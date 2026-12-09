@@ -22,6 +22,8 @@ Self-hosted personal deployments, air-gapped enterprise clusters, and multi-regi
 - **Low-Overhead RTT Probe Responder**: Responds to STUN Binding and comprehension-optional `VELPANE-RTT-PROBE` (`0x8056`) probes with microsecond server receive/transmit timestamps and node drain/load telemetry so dual peers can pick the region minimizing `RTT_host + RTT_client`.
 - **Instant Entity Revocation (`< 100 ms`) & Graceful Drain (`SIGUSR1`)**:
   Internal authenticated control endpoint (`POST /internal/v1/revoke`) atomically trips the entity kill-switch and closes all active UDP and TCP allocations in under `100 ms`. Sending `SIGUSR1` enters drain mode, rejecting new allocations while preserving active sessions.
+- **Auditable Terminal & Agent Hooks (`./hooks/`)**:
+  Includes the open-source shell (`zsh`, `bash`, `fish`, `ps1`) and Coding Agent (`Claude Code`, `ACP`, `Codex`, `agy`, `Kimi`, `Pi`) hook scripts installed by `velpane hooks install`, enforcing `<= 4096`-byte C0/Bidi-sanitized `OSC 7501` beacons and `0600` local IPC authentication with zero `argv` token leakage. See [`hooks/README.md`](./hooks/README.md).
 
 ---
 

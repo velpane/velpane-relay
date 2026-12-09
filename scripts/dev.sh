@@ -30,6 +30,7 @@ allowed_doc_hosts = {
     "img.shields.io",
     "127.0.0.1",
     "localhost",
+    "169.254.169.254",
 }
 
 skip_dirs = {".git", "target", "coverage"}
@@ -87,6 +88,13 @@ run_check() {
     cargo clippy --offline --all-targets --all-features -- -D warnings
     if command -v cargo-deny >/dev/null 2>&1; then
         cargo deny check licenses bans sources
+    fi
+    bash -n hooks/shell/velpane-hook.bash hooks/agents/velpane-claude-hook.sh hooks/agents/velpane-acp-attach.sh
+    if command -v zsh >/dev/null 2>&1; then
+        zsh -n hooks/shell/velpane-hook.zsh
+    fi
+    if command -v shellcheck >/dev/null 2>&1; then
+        shellcheck hooks/shell/velpane-hook.bash hooks/agents/velpane-claude-hook.sh hooks/agents/velpane-acp-attach.sh
     fi
     run_hygiene_and_license_audit
 }

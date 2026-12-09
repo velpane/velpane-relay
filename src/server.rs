@@ -135,6 +135,7 @@ impl RunningRelay {
             Arc::clone(&clock),
             config.region.clone(),
             config.relay_public_ip,
+            config.allow_private_peers,
             config.relay_port_range,
         ));
 
@@ -230,6 +231,7 @@ impl RunningRelay {
             Arc::clone(&clock),
             config.region.clone(),
             config.relay_public_ip,
+            config.allow_private_peers,
             config.relay_port_range,
             Some(Arc::clone(&udp_net)),
         ));

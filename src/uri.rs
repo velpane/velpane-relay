@@ -69,9 +69,13 @@ impl RelayConnectionUri {
             return Err(UriError::FragmentNotAllowed);
         }
 
-        let rest = input
-            .strip_prefix(VELPANE_RELAY_SCHEME)
-            .ok_or(UriError::UnsupportedScheme)?;
+        let (rest, scheme_implies_tls) = if let Some(r) = input.strip_prefix(VELPANE_RELAY_SCHEME) {
+            (r, false)
+        } else if let Some(r) = input.strip_prefix("velpane-relays://") {
+            (r, true)
+        } else {
+            return Err(UriError::UnsupportedScheme);
+        };
 
         let (authority_and_path, query) = rest.split_once('?').ok_or(UriError::MissingSecret)?;
 
@@ -128,7 +132,7 @@ impl RelayConnectionUri {
 
         let secret_str = secret_raw.ok_or(UriError::MissingSecret)?;
         let secret = SecretToken::from_str_checked(&secret_str, reject_dev_prefix)?;
-        let tls = tls_override.unwrap_or(port == 443);
+        let tls = tls_override.unwrap_or(scheme_implies_tls || port == 443);
 
         Ok(Self {
             host: canonical_host,

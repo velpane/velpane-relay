@@ -46,6 +46,10 @@ struct CliArgs {
     #[arg(long, env = "VELPANE_RELAY_PUBLIC_IP")]
     relay_public_ip: Option<IpAddr>,
 
+    /// Enterprise LAN opt-in allowing RFC1918/ULA private peer IPs on non-loopback relays.
+    #[arg(long, env = "VELPANE_ALLOW_PRIVATE_PEERS", default_value_t = false)]
+    allow_private_peers: bool,
+
     /// Advertise TLS 443 (`turns://`) in the pasteable startup URI.
     #[arg(long, env = "VELPANE_AUTO_TLS", default_value_t = false)]
     auto_tls: bool,
@@ -142,6 +146,7 @@ async fn main() -> anyhow::Result<()> {
         public_domain: args.public_domain,
         public_port: args.public_port,
         relay_public_ip: args.relay_public_ip,
+        allow_private_peers: args.allow_private_peers,
         auto_tls: args.auto_tls,
         production_mode: args.production_mode,
         realm: args.realm,

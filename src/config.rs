@@ -29,6 +29,8 @@ pub struct RelayConfig {
     pub public_port: u16,
     /// IP address stamped into `XOR-RELAYED-ADDRESS` for peer media packets.
     pub relay_public_ip: IpAddr,
+    /// Enterprise LAN opt-in allowing RFC1918/ULA private peer addresses on non-loopback relays.
+    pub allow_private_peers: bool,
     /// Whether `turns://` TLS 443 is advertised in the generated `SPEC-20` connection string.
     pub auto_tls: bool,
     /// STUN/TURN authentication realm.
@@ -75,6 +77,9 @@ pub struct RawRelayConfig {
     pub public_port: Option<u16>,
     /// Public IP returned in `XOR-RELAYED-ADDRESS`.
     pub relay_public_ip: Option<IpAddr>,
+    /// Explicit enterprise LAN opt-in allowing RFC1918/ULA private peer addresses.
+    #[serde(default)]
+    pub allow_private_peers: bool,
     /// Advertise TLS `turns://` in the startup connection URI.
     #[serde(default)]
     pub auto_tls: bool,
@@ -138,6 +143,7 @@ impl RawRelayConfig {
                 .or_else(|| self.public_domain.take()),
             public_port: overrides.public_port.or(self.public_port),
             relay_public_ip: overrides.relay_public_ip.or(self.relay_public_ip),
+            allow_private_peers: overrides.allow_private_peers || self.allow_private_peers,
             auto_tls: overrides.auto_tls || self.auto_tls,
             production_mode: overrides.production_mode || self.production_mode,
             realm: overrides.realm.take().or_else(|| self.realm.take()),
@@ -334,6 +340,7 @@ impl RawRelayConfig {
             public_domain,
             public_port,
             relay_public_ip,
+            allow_private_peers: self.allow_private_peers,
             auto_tls: self.auto_tls,
             realm,
             region,

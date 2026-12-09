@@ -59,6 +59,7 @@ All settings can be supplied via CLI flags, environment variables, or an optiona
 | `VELPANE_PUBLIC_DOMAIN` | `127.0.0.1` | Public hostname or IP advertised in the startup connection string |
 | `VELPANE_PUBLIC_PORT` | `443` (if `AUTO_TLS`) else UDP port | Public port advertised in the startup connection string |
 | `VELPANE_RELAY_PUBLIC_IP` | Listener IP (`127.0.0.1` if unspecified) | Public IPv4/IPv6 address returned in `XOR-RELAYED-ADDRESS` |
+| `VELPANE_ALLOW_PRIVATE_PEERS` | `false` | Allow RFC1918/ULA private peer IPs on enterprise LAN relays (loopback/IMDS/broadcast/multicast stay blocked) |
 | `VELPANE_RELAY_SECRET` | — | Static shared secret for self-hosted mode (`>= 16` bytes) |
 | `VELPANE_TURN_REST_SECRET` | — | HMAC-SHA256 shared secret for stateless 12-hour `turn-rest` credentials |
 | `VELPANE_CONTROL_TOKEN` | — | Bearer token protecting `POST /internal/v1/revoke` and `POST /internal/v1/quota` |

@@ -32,11 +32,11 @@ use velpane_relay::loopback::VirtualStreamListener;
 use velpane_relay::stun::{
     ATTR_DATA, ATTR_NONCE, ATTR_REALM, ATTR_USERNAME, ATTR_XOR_PEER_ADDRESS,
     CHANNEL_DATA_HEADER_LEN, MSG_ALLOCATE_ERROR, MSG_ALLOCATE_REQUEST, MSG_ALLOCATE_RESPONSE,
-    MSG_BINDING_REQUEST, MSG_BINDING_RESPONSE, MSG_CHANNEL_BIND_REQUEST, MSG_CHANNEL_BIND_RESPONSE,
-    MSG_CREATE_PERMISSION_REQUEST, MSG_CREATE_PERMISSION_RESPONSE, MSG_DATA_INDICATION,
-    MSG_REFRESH_REQUEST, MSG_REFRESH_RESPONSE, MSG_SEND_INDICATION, STUN_HEADER_LEN,
-    StunMessageBuilder, TRANSPORT_PROTOCOL_UDP, WireFrame, decode_wire_frame,
-    encode_channel_data_into,
+    MSG_BINDING_REQUEST, MSG_BINDING_RESPONSE, MSG_CHANNEL_BIND_ERROR, MSG_CHANNEL_BIND_REQUEST,
+    MSG_CHANNEL_BIND_RESPONSE, MSG_CREATE_PERMISSION_ERROR, MSG_CREATE_PERMISSION_REQUEST,
+    MSG_CREATE_PERMISSION_RESPONSE, MSG_DATA_INDICATION, MSG_REFRESH_REQUEST, MSG_REFRESH_RESPONSE,
+    MSG_SEND_INDICATION, STUN_HEADER_LEN, StunMessageBuilder, TRANSPORT_PROTOCOL_UDP, WireFrame,
+    decode_wire_frame, encode_channel_data_into,
 };
 use velpane_relay::usage::flush_usage_once;
 use velpane_relay::{
@@ -268,11 +268,23 @@ async fn e2e_udp_turn_lifecycle_high_entropy_ciphertext_and_sub_millisecond_late
     let relayed_addr = alloc_attrs.xor_relayed_address.unwrap();
 
     // 4. Unpermitted peer packet must be silently dropped before CreatePermission
+    //    (deterministic scheduler yield wait on atomic drop counter — zero fixed timer wait)
     peer_sock
         .send_to(b"unpermitted_probe", relayed_addr)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while env
+            .relay()
+            .metrics()
+            .dropped_packets(DropReason::Unpermitted)
+            < 1
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(
         env.relay()
             .metrics()
@@ -857,4 +869,262 @@ async fn e2e_internal_healthz_metrics_revoke_under_100ms_quota_drain_and_usage_w
 
     collector_task.abort();
     env.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_turn_ssrf_broadcast_loopback_imds_and_family_mismatch_rejected() {
+    // Configure a production-like non-loopback public IPv4 relay (`1.1.1.10`) with `allow_private_peers = false`
+    let mut raw = RawRelayConfig::default();
+    raw.udp_bind = Some("127.0.0.1:0".to_owned());
+    raw.tcp_bind = Some("127.0.0.1:0".to_owned());
+    raw.internal_bind = Some("127.0.0.1:0".to_owned());
+    raw.public_domain = Some("relay.example.com".to_owned());
+    raw.relay_public_ip = Some("1.1.1.10".parse().unwrap());
+    raw.allow_private_peers = false;
+    raw.realm = Some("velpane-relay".to_owned());
+    raw.region = Some("ssrf-e2e".to_owned());
+    raw.turn_rest_secret = Some(TEST_REST_SECRET.to_owned());
+    let cfg = raw.validate().unwrap();
+
+    let clock = Arc::new(SystemClock::new());
+    let harness =
+        RunningRelay::start_virtual_loopback(cfg, clock, Arc::new(NoopUsageReporter)).unwrap();
+    let relay_udp = harness.relay.udp_local_addr();
+    let client_sock = RelayUdpSocket::Virtual(harness.bind_udp().unwrap());
+    let mut buf = vec![0u8; 4096];
+
+    // 401 challenge + authenticated Allocate
+    let mut chal_req = StunMessageBuilder::new(MSG_ALLOCATE_REQUEST, [0x71; 12]);
+    chal_req.push_requested_transport(TRANSPORT_PROTOCOL_UDP);
+    client_sock
+        .send_to(&chal_req.build(), relay_udp)
+        .await
+        .unwrap();
+    let (n, _) = client_sock.recv_from(&mut buf).await.unwrap();
+    let WireFrame::Stun(chal) = decode_wire_frame(&buf[..n]).unwrap() else {
+        panic!("expected 401");
+    };
+    let ca = chal.parse_attributes().unwrap();
+    let realm = ca.realm.unwrap().to_owned();
+    let nonce = ca.nonce.unwrap().to_owned();
+
+    let now_unix = SystemClock::new().now_unix_secs();
+    let username = format!("{}:ent_ssrf_audit:pro", now_unix + 3_600);
+    let rest_secret = SecretToken::from_str_checked(TEST_REST_SECRET, true).unwrap();
+    let pw = derive_turn_rest_password(&rest_secret, &username);
+    let keys = StunIntegrityKeys::derive(&username, &realm, pw.as_bytes());
+
+    let mut alloc_req = StunMessageBuilder::new(MSG_ALLOCATE_REQUEST, [0x72; 12]);
+    alloc_req
+        .push_requested_transport(TRANSPORT_PROTOCOL_UDP)
+        .push_str(ATTR_USERNAME, &username)
+        .push_str(ATTR_REALM, &realm)
+        .push_str(ATTR_NONCE, &nonce)
+        .sign_integrity_sha256(&keys);
+    client_sock
+        .send_to(&alloc_req.build(), relay_udp)
+        .await
+        .unwrap();
+    let (an, _) = client_sock.recv_from(&mut buf).await.unwrap();
+    let WireFrame::Stun(alloc_ok) = decode_wire_frame(&buf[..an]).unwrap() else {
+        panic!("expected Allocate Response");
+    };
+    assert_eq!(alloc_ok.msg_type, MSG_ALLOCATE_RESPONSE);
+
+    // 1. IPv6 peer on IPv4 relay -> 443 Peer Address Family Mismatch on CreatePermission & ChannelBind
+    let ipv6_peer: SocketAddr = "[2606:4700:4700::1111]:5349".parse().unwrap();
+    let mut cp_v6 = StunMessageBuilder::new(MSG_CREATE_PERMISSION_REQUEST, [0x73; 12]);
+    cp_v6
+        .push_xor_address(ATTR_XOR_PEER_ADDRESS, ipv6_peer)
+        .push_str(ATTR_USERNAME, &username)
+        .push_str(ATTR_REALM, &realm)
+        .push_str(ATTR_NONCE, &nonce)
+        .sign_integrity_sha256(&keys);
+    client_sock
+        .send_to(&cp_v6.build(), relay_udp)
+        .await
+        .unwrap();
+    let (en, _) = client_sock.recv_from(&mut buf).await.unwrap();
+    let WireFrame::Stun(cp_v6_err) = decode_wire_frame(&buf[..en]).unwrap() else {
+        panic!("expected CreatePermission Error");
+    };
+    assert_eq!(cp_v6_err.msg_type, MSG_CREATE_PERMISSION_ERROR);
+    assert_eq!(
+        cp_v6_err
+            .parse_attributes()
+            .unwrap()
+            .error_code
+            .map(|(c, _)| c),
+        Some(443)
+    );
+
+    let mut cb_v6 = StunMessageBuilder::new(MSG_CHANNEL_BIND_REQUEST, [0x74; 12]);
+    cb_v6
+        .push_channel_number(0x4200)
+        .push_xor_address(ATTR_XOR_PEER_ADDRESS, ipv6_peer)
+        .push_str(ATTR_USERNAME, &username)
+        .push_str(ATTR_REALM, &realm)
+        .push_str(ATTR_NONCE, &nonce)
+        .sign_integrity_sha256(&keys);
+    client_sock
+        .send_to(&cb_v6.build(), relay_udp)
+        .await
+        .unwrap();
+    let (en, _) = client_sock.recv_from(&mut buf).await.unwrap();
+    let WireFrame::Stun(cb_v6_err) = decode_wire_frame(&buf[..en]).unwrap() else {
+        panic!("expected ChannelBind Error");
+    };
+    assert_eq!(cb_v6_err.msg_type, MSG_CHANNEL_BIND_ERROR);
+    assert_eq!(
+        cb_v6_err
+            .parse_attributes()
+            .unwrap()
+            .error_code
+            .map(|(c, _)| c),
+        Some(443)
+    );
+
+    // 2. SSRF & amplification targets -> 403 Forbidden on CreatePermission & ChannelBind
+    for (idx, forbidden_str) in [
+        "0.0.0.0:9000",
+        "255.255.255.255:9000",
+        "224.0.0.1:9000",
+        "127.0.0.1:5432",
+        "169.254.169.254:80",
+        "10.0.0.12:8080",
+        "172.16.0.5:8080",
+        "192.168.1.1:8080",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bad_peer: SocketAddr = forbidden_str.parse().unwrap();
+        let tx_byte = u8::try_from(0x80 + idx * 2).unwrap();
+
+        let mut cp_bad = StunMessageBuilder::new(MSG_CREATE_PERMISSION_REQUEST, [tx_byte; 12]);
+        cp_bad
+            .push_xor_address(ATTR_XOR_PEER_ADDRESS, bad_peer)
+            .push_str(ATTR_USERNAME, &username)
+            .push_str(ATTR_REALM, &realm)
+            .push_str(ATTR_NONCE, &nonce)
+            .sign_integrity_sha256(&keys);
+        client_sock
+            .send_to(&cp_bad.build(), relay_udp)
+            .await
+            .unwrap();
+        let (rn, _) = client_sock.recv_from(&mut buf).await.unwrap();
+        let WireFrame::Stun(cp_err) = decode_wire_frame(&buf[..rn]).unwrap() else {
+            panic!("expected 403 CreatePermission error for {forbidden_str}");
+        };
+        assert_eq!(cp_err.msg_type, MSG_CREATE_PERMISSION_ERROR);
+        assert_eq!(
+            cp_err
+                .parse_attributes()
+                .unwrap()
+                .error_code
+                .map(|(c, _)| c),
+            Some(403),
+            "expected 403 on CreatePermission for {forbidden_str}"
+        );
+
+        let mut cb_bad = StunMessageBuilder::new(MSG_CHANNEL_BIND_REQUEST, [tx_byte + 1; 12]);
+        cb_bad
+            .push_channel_number(0x4201)
+            .push_xor_address(ATTR_XOR_PEER_ADDRESS, bad_peer)
+            .push_str(ATTR_USERNAME, &username)
+            .push_str(ATTR_REALM, &realm)
+            .push_str(ATTR_NONCE, &nonce)
+            .sign_integrity_sha256(&keys);
+        client_sock
+            .send_to(&cb_bad.build(), relay_udp)
+            .await
+            .unwrap();
+        let (rn, _) = client_sock.recv_from(&mut buf).await.unwrap();
+        let WireFrame::Stun(cb_err) = decode_wire_frame(&buf[..rn]).unwrap() else {
+            panic!("expected 403 ChannelBind error for {forbidden_str}");
+        };
+        assert_eq!(cb_err.msg_type, MSG_CHANNEL_BIND_ERROR);
+        assert_eq!(
+            cb_err
+                .parse_attributes()
+                .unwrap()
+                .error_code
+                .map(|(c, _)| c),
+            Some(403),
+            "expected 403 on ChannelBind for {forbidden_str}"
+        );
+    }
+
+    // 3. Port 0 rejected with 403 on ChannelBind and dropped on Send indication even after IP permission
+    let public_peer_ok: SocketAddr = "8.8.8.8:50000".parse().unwrap();
+    let public_peer_port0: SocketAddr = "8.8.8.8:0".parse().unwrap();
+
+    let mut cp_ok = StunMessageBuilder::new(MSG_CREATE_PERMISSION_REQUEST, [0xA0; 12]);
+    cp_ok
+        .push_xor_address(ATTR_XOR_PEER_ADDRESS, public_peer_ok)
+        .push_str(ATTR_USERNAME, &username)
+        .push_str(ATTR_REALM, &realm)
+        .push_str(ATTR_NONCE, &nonce)
+        .sign_integrity_sha256(&keys);
+    client_sock
+        .send_to(&cp_ok.build(), relay_udp)
+        .await
+        .unwrap();
+    let (rn, _) = client_sock.recv_from(&mut buf).await.unwrap();
+    let WireFrame::Stun(cp_resp) = decode_wire_frame(&buf[..rn]).unwrap() else {
+        panic!("expected CreatePermission Response");
+    };
+    assert_eq!(cp_resp.msg_type, MSG_CREATE_PERMISSION_RESPONSE);
+
+    let mut cb_port0 = StunMessageBuilder::new(MSG_CHANNEL_BIND_REQUEST, [0xA1; 12]);
+    cb_port0
+        .push_channel_number(0x4202)
+        .push_xor_address(ATTR_XOR_PEER_ADDRESS, public_peer_port0)
+        .push_str(ATTR_USERNAME, &username)
+        .push_str(ATTR_REALM, &realm)
+        .push_str(ATTR_NONCE, &nonce)
+        .sign_integrity_sha256(&keys);
+    client_sock
+        .send_to(&cb_port0.build(), relay_udp)
+        .await
+        .unwrap();
+    let (rn, _) = client_sock.recv_from(&mut buf).await.unwrap();
+    let WireFrame::Stun(cb0_err) = decode_wire_frame(&buf[..rn]).unwrap() else {
+        panic!("expected 403 on port 0 ChannelBind");
+    };
+    assert_eq!(
+        cb0_err
+            .parse_attributes()
+            .unwrap()
+            .error_code
+            .map(|(c, _)| c),
+        Some(403)
+    );
+
+    let before_drops = harness
+        .relay
+        .metrics()
+        .dropped_packets(DropReason::Unpermitted);
+    let mut send_port0 = StunMessageBuilder::new(MSG_SEND_INDICATION, [0xA2; 12]);
+    send_port0
+        .push_xor_address(ATTR_XOR_PEER_ADDRESS, public_peer_port0)
+        .push_attr(ATTR_DATA, b"opaque_ciphertext");
+    client_sock
+        .send_to(&send_port0.build(), relay_udp)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while harness
+            .relay
+            .metrics()
+            .dropped_packets(DropReason::Unpermitted)
+            <= before_drops
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    harness.relay.shutdown().await;
 }

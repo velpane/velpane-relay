@@ -39,6 +39,7 @@ pub use probe::{
     DualPeerRegionCandidate, RttProbeReply, RttProbeRequest, median_of_three_us,
     select_optimal_region, should_migrate_relay_node,
 };
+pub use protocol::{PeerAddressRejection, validate_peer_address};
 pub use secret::SecretToken;
 pub use server::RunningRelay;
 #[cfg(unix)]

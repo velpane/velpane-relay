@@ -13,8 +13,9 @@ use velpane_relay::stun::{
     encode_channel_data_into, encode_data_indication_into,
 };
 use velpane_relay::{
-    DualPeerRegionCandidate, FrameError, RttProbeReply, RttProbeRequest, TrafficClass,
-    median_of_three_us, select_optimal_region, should_migrate_relay_node,
+    DualPeerRegionCandidate, FrameError, PeerAddressRejection, RttProbeReply, RttProbeRequest,
+    TrafficClass, median_of_three_us, select_optimal_region, should_migrate_relay_node,
+    validate_peer_address,
 };
 
 #[test]
@@ -436,6 +437,145 @@ fn framing_negative_attribute_boundaries_and_large_integrity_frame() {
     };
     let la = lv.parse_attributes().unwrap();
     assert!(lv.verify_integrity(&la, &keys));
+}
+
+#[test]
+fn peer_address_validation_blocks_ssrf_broadcast_multicast_port0_and_family_mismatch() {
+    let public_v4: IpAddr = "1.1.1.1".parse().unwrap();
+    let loopback_v4: IpAddr = "127.0.0.1".parse().unwrap();
+    let public_v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+
+    // Valid public IPv4 & IPv6 peers pass
+    assert_eq!(
+        validate_peer_address("8.8.8.8:5349".parse().unwrap(), public_v4, false, true),
+        Ok(())
+    );
+    assert_eq!(
+        validate_peer_address(
+            "[2620:fe::fe]:5349".parse().unwrap(),
+            public_v6,
+            false,
+            true
+        ),
+        Ok(())
+    );
+
+    // 443 Peer Address Family Mismatch (IPv6 on IPv4 relay and IPv4 on IPv6 relay)
+    assert_eq!(
+        validate_peer_address(
+            "[2620:fe::fe]:5349".parse().unwrap(),
+            public_v4,
+            false,
+            true
+        ),
+        Err(PeerAddressRejection::AddressFamilyMismatch)
+    );
+    assert_eq!(
+        validate_peer_address("8.8.8.8:5349".parse().unwrap(), public_v6, false, true),
+        Err(PeerAddressRejection::AddressFamilyMismatch)
+    );
+
+    // Port 0 rejected for ChannelBind/Send (require_nonzero_port=true), ignored for CreatePermission
+    assert_eq!(
+        validate_peer_address("8.8.8.8:0".parse().unwrap(), public_v4, false, true),
+        Err(PeerAddressRejection::Forbidden)
+    );
+    assert_eq!(
+        validate_peer_address("8.8.8.8:0".parse().unwrap(), public_v4, false, false),
+        Ok(())
+    );
+
+    // Unconditionally forbidden IPv4 targets (even on loopback dev relay & even with allow_private_peers=true!)
+    for always_bad_v4 in [
+        "0.0.0.0:9000",
+        "0.1.2.3:9000",
+        "224.0.0.1:9000",
+        "239.255.255.250:1900",
+        "240.0.0.1:9000",
+        "255.255.255.255:9000",
+    ] {
+        let addr: SocketAddr = always_bad_v4.parse().unwrap();
+        assert_eq!(
+            validate_peer_address(addr, loopback_v4, true, false),
+            Err(PeerAddressRejection::Forbidden),
+            "expected 403 Forbidden for {always_bad_v4} on loopback relay"
+        );
+        assert_eq!(
+            validate_peer_address(addr, public_v4, true, false),
+            Err(PeerAddressRejection::Forbidden),
+            "expected 403 Forbidden for {always_bad_v4} on public relay"
+        );
+    }
+
+    // Loopback & Cloud IMDS / link-local blocked on non-loopback relay even with allow_private_peers=true!
+    for imds_or_loopback in [
+        "127.0.0.1:8080",
+        "127.0.1.1:6379",
+        "169.254.169.254:80",
+        "169.254.0.1:80",
+    ] {
+        let addr: SocketAddr = imds_or_loopback.parse().unwrap();
+        assert_eq!(
+            validate_peer_address(addr, public_v4, true, false),
+            Err(PeerAddressRejection::Forbidden),
+            "expected 403 Forbidden for {imds_or_loopback}"
+        );
+    }
+
+    // Private RFC1918 / CGNAT / Documentation / Benchmarking blocked by default, permitted when allow_private_peers=true
+    for private_v4 in [
+        "10.0.0.5:5000",
+        "172.16.10.2:5000",
+        "192.168.1.20:5000",
+        "100.64.0.10:5000",
+        "192.0.0.1:5000",
+        "192.0.2.1:5000",
+        "198.18.0.1:5000",
+        "198.51.100.1:5000",
+        "203.0.113.1:5000",
+    ] {
+        let addr: SocketAddr = private_v4.parse().unwrap();
+        assert_eq!(
+            validate_peer_address(addr, public_v4, false, true),
+            Err(PeerAddressRejection::Forbidden),
+            "expected default 403 Forbidden for {private_v4}"
+        );
+        assert_eq!(
+            validate_peer_address(addr, public_v4, true, true),
+            Ok(()),
+            "expected enterprise LAN allow_private_peers=true to accept {private_v4}"
+        );
+    }
+
+    // IPv6 SSRF, unspecified, multicast, IPv4-mapped, NAT64, link-local, loopback, ULA, and doc ranges
+    for always_bad_v6 in [
+        "[::]:9000",
+        "[ff02::1]:9000",
+        "[::ffff:127.0.0.1]:8080",
+        "[::ffff:169.254.169.254]:80",
+        "[64:ff9b::a9fe:a9fe]:80",
+        "[::1]:8080",
+        "[fe80::1]:8080",
+    ] {
+        let addr: SocketAddr = always_bad_v6.parse().unwrap();
+        assert_eq!(
+            validate_peer_address(addr, public_v6, true, false),
+            Err(PeerAddressRejection::Forbidden),
+            "expected 403 Forbidden for IPv6 {always_bad_v6}"
+        );
+    }
+    for private_v6 in [
+        "[fc00::42]:9000",
+        "[fd12:3456::1]:9000",
+        "[2001:db8::1]:9000",
+    ] {
+        let addr: SocketAddr = private_v6.parse().unwrap();
+        assert_eq!(
+            validate_peer_address(addr, public_v6, false, true),
+            Err(PeerAddressRejection::Forbidden)
+        );
+        assert_eq!(validate_peer_address(addr, public_v6, true, true), Ok(()));
+    }
 }
 
 proptest! {

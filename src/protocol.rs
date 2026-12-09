@@ -55,6 +55,8 @@ pub struct RelayProtocolEngine {
     pub region_tag: [u8; 16],
     /// Public IP returned in `XOR-RELAYED-ADDRESS`.
     pub relay_public_ip: IpAddr,
+    /// Explicit enterprise LAN opt-in permitting RFC1918/CGNAT/ULA private peer ranges.
+    pub allow_private_peers: bool,
     /// Optional inclusive UDP port range `(min, max)` for peer relay sockets.
     pub relay_port_range: Option<(u16, u16)>,
     /// Optional virtual UDP switch used in sandboxed loopback harnesses.
@@ -63,9 +65,106 @@ pub struct RelayProtocolEngine {
     port_cursor: AtomicU64,
 }
 
+/// Rejection classification when validating a TURN `XOR-PEER-ADDRESS` (`RFC 8656 §9.1 / §21.1.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerAddressRejection {
+    /// Peer IP family differs from the allocation's relayed IP family (`443 Peer Address Family Mismatch`).
+    AddressFamilyMismatch,
+    /// Peer IP or port is prohibited by SSRF, broadcast, multicast, or port-0 rules (`403 Forbidden`).
+    Forbidden,
+}
+
+/// Validates a TURN peer transport address against RFC 8656 §9.1 / §10.1 / §11.1 / §21.1.3
+/// and CVE-2020-26262 SSRF / broadcast amplification protections.
+pub fn validate_peer_address(
+    peer_addr: SocketAddr,
+    relay_public_ip: IpAddr,
+    allow_private_peers: bool,
+    require_nonzero_port: bool,
+) -> Result<(), PeerAddressRejection> {
+    if peer_addr.ip().is_ipv4() != relay_public_ip.is_ipv4() {
+        return Err(PeerAddressRejection::AddressFamilyMismatch);
+    }
+    if require_nonzero_port && peer_addr.port() == 0 {
+        return Err(PeerAddressRejection::Forbidden);
+    }
+
+    let relay_is_loopback = relay_public_ip.is_loopback();
+    match peer_addr.ip() {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            // Always reject unspecified (`0.0.0.0`), "this network" (`0.0.0.0/8`),
+            // multicast (`224.0.0.0/4`), broadcast (`255.255.255.255`), and Class E (`240.0.0.0/4`).
+            if v4.is_unspecified()
+                || octets[0] == 0
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || octets[0] >= 240
+            {
+                return Err(PeerAddressRejection::Forbidden);
+            }
+
+            if !relay_is_loopback {
+                // Non-loopback relays unconditionally block loopback (`127.0.0.0/8`) and
+                // link-local / cloud IMDS (`169.254.0.0/16`) even when `allow_private_peers` is set.
+                if v4.is_loopback() || v4.is_link_local() {
+                    return Err(PeerAddressRejection::Forbidden);
+                }
+                if !allow_private_peers
+                    && (v4.is_private()
+                        || v4.is_documentation()
+                        || is_ipv4_cgnat(octets)
+                        || is_ipv4_benchmarking(octets)
+                        || is_ipv4_ietf_protocol(octets))
+                {
+                    return Err(PeerAddressRejection::Forbidden);
+                }
+            }
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            // Always reject unspecified (`::`), multicast (`ff00::/8`), IPv4-mapped (`::ffff:0:0/96`),
+            // and NAT64 well-known prefix (`64:ff9b::/96`).
+            if v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.to_ipv4_mapped().is_some()
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b)
+            {
+                return Err(PeerAddressRejection::Forbidden);
+            }
+
+            if !relay_is_loopback {
+                if v6.is_loopback() || v6.is_unicast_link_local() {
+                    return Err(PeerAddressRejection::Forbidden);
+                }
+                if !allow_private_peers
+                    && (v6.is_unique_local() || (segs[0] == 0x2001 && segs[1] == 0x0db8))
+                {
+                    return Err(PeerAddressRejection::Forbidden);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+const fn is_ipv4_cgnat(octets: [u8; 4]) -> bool {
+    octets[0] == 100 && (octets[1] & 0xC0) == 64
+}
+
+const fn is_ipv4_benchmarking(octets: [u8; 4]) -> bool {
+    octets[0] == 198 && (octets[1] & 0xFE) == 18
+}
+
+const fn is_ipv4_ietf_protocol(octets: [u8; 4]) -> bool {
+    octets[0] == 192 && octets[1] == 0 && octets[2] == 0
+}
+
 impl RelayProtocolEngine {
     /// Creates a new protocol engine backed by real OS UDP sockets.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         authenticator: RelayAuthenticator,
         table: Arc<ShardedAllocationTable>,
@@ -73,6 +172,7 @@ impl RelayProtocolEngine {
         clock: Arc<dyn Clock>,
         region: String,
         relay_public_ip: IpAddr,
+        allow_private_peers: bool,
         relay_port_range: Option<(u16, u16)>,
     ) -> Self {
         Self::with_virtual_udp(
@@ -82,6 +182,7 @@ impl RelayProtocolEngine {
             clock,
             region,
             relay_public_ip,
+            allow_private_peers,
             relay_port_range,
             None,
         )
@@ -97,6 +198,7 @@ impl RelayProtocolEngine {
         clock: Arc<dyn Clock>,
         region: String,
         relay_public_ip: IpAddr,
+        allow_private_peers: bool,
         relay_port_range: Option<(u16, u16)>,
         virtual_udp: Option<Arc<VirtualUdpNetwork>>,
     ) -> Self {
@@ -109,6 +211,7 @@ impl RelayProtocolEngine {
             region,
             region_tag,
             relay_public_ip,
+            allow_private_peers,
             relay_port_range,
             virtual_udp,
             port_cursor: AtomicU64::new(0),
@@ -263,6 +366,17 @@ impl RelayProtocolEngine {
             self.metrics.inc_dropped(DropReason::Malformed);
             return;
         };
+        if validate_peer_address(
+            peer_addr,
+            self.relay_public_ip,
+            self.allow_private_peers,
+            true,
+        )
+        .is_err()
+        {
+            self.metrics.inc_dropped(DropReason::Unpermitted);
+            return;
+        }
         let Some(alloc) = self.table.get_allocation(tuple) else {
             self.metrics.inc_dropped(DropReason::Unpermitted);
             return;
@@ -440,6 +554,8 @@ impl RelayProtocolEngine {
                     Ok(alloc) => {
                         spawn_peer_to_client_loop(
                             alloc,
+                            self.relay_public_ip,
+                            self.allow_private_peers,
                             Arc::clone(&self.clock),
                             Arc::clone(&self.metrics),
                         );
@@ -486,6 +602,23 @@ impl RelayProtocolEngine {
                         use_sha256,
                     );
                 }
+                for &peer_addr in &attrs.xor_peer_addresses {
+                    if let Err(rej) = validate_peer_address(
+                        peer_addr,
+                        self.relay_public_ip,
+                        self.allow_private_peers,
+                        false,
+                    ) {
+                        self.metrics.inc_dropped(DropReason::Unpermitted);
+                        return map_peer_rejection_error(
+                            pkt.msg_type,
+                            pkt.transaction_id,
+                            rej,
+                            &keys,
+                            use_sha256,
+                        );
+                    }
+                }
                 let peer_ips: Vec<IpAddr> = attrs
                     .xor_peer_addresses
                     .iter()
@@ -517,6 +650,21 @@ impl RelayProtocolEngine {
                         use_sha256,
                     );
                 };
+                if let Err(rej) = validate_peer_address(
+                    peer_addr,
+                    self.relay_public_ip,
+                    self.allow_private_peers,
+                    true,
+                ) {
+                    self.metrics.inc_dropped(DropReason::Unpermitted);
+                    return map_peer_rejection_error(
+                        pkt.msg_type,
+                        pkt.transaction_id,
+                        rej,
+                        &keys,
+                        use_sha256,
+                    );
+                }
                 let traffic_class = attrs.traffic_class.unwrap_or(TrafficClass::Video);
                 match self
                     .table
@@ -617,6 +765,8 @@ pub fn bind_tuned_udp_std(
 /// allocations occur on the UDP forwarding fast path.
 fn spawn_peer_to_client_loop(
     alloc: Arc<AllocationEntry>,
+    relay_public_ip: IpAddr,
+    allow_private_peers: bool,
     clock: Arc<dyn Clock>,
     metrics: Arc<RelayMetrics>,
 ) {
@@ -639,6 +789,10 @@ fn spawn_peer_to_client_loop(
                     let recv_mono_ns = clock.now_monotonic_ns();
                     if alloc.expires_at_mono_ns.load(Ordering::Acquire) <= recv_mono_ns {
                         break;
+                    }
+                    if validate_peer_address(peer_addr, relay_public_ip, allow_private_peers, true).is_err() {
+                        metrics.inc_dropped(DropReason::Unpermitted);
+                        continue;
                     }
 
                     let snap = alloc.peer_routes.load();
@@ -754,6 +908,20 @@ fn finalize_signed(
     }
     builder.push_fingerprint();
     builder.build()
+}
+
+fn map_peer_rejection_error(
+    req_type: u16,
+    transaction_id: [u8; 12],
+    rejection: PeerAddressRejection,
+    keys: &StunIntegrityKeys,
+    use_sha256: bool,
+) -> Vec<u8> {
+    let (code, reason) = match rejection {
+        PeerAddressRejection::AddressFamilyMismatch => (443, "Peer Address Family Mismatch"),
+        PeerAddressRejection::Forbidden => (403, "Forbidden Peer Address"),
+    };
+    build_signed_error(req_type, transaction_id, code, reason, keys, use_sha256)
 }
 
 fn map_alloc_error(

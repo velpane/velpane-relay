@@ -1,0 +1,626 @@
+//! Asynchronous dual-listener (`UDP 3478` + `TCP 443` stream-framed fallback) TURN relay runtime.
+
+use std::fmt;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::auth::RelayAuthenticator;
+use crate::clock::{Clock, SystemClock};
+use crate::config::RelayConfig;
+use crate::control::{InternalControlState, build_internal_router};
+use crate::error::RelayError;
+use crate::loopback::{RelayUdpSocket, VirtualUdpNetwork};
+#[cfg(unix)]
+use crate::loopback::{VirtualStreamConnector, VirtualStreamListener};
+use crate::metrics::{DropReason, RelayMetrics};
+use crate::protocol::{EngineReply, RelayProtocolEngine, bind_tuned_udp_std};
+use crate::stun::{
+    CHANNEL_DATA_HEADER_LEN, MAX_CHANNEL_DATA_PAYLOAD_LEN, MAX_STUN_BODY_LEN, STUN_HEADER_LEN,
+    STUN_MAGIC_COOKIE, is_valid_channel_number,
+};
+use crate::table::{ClientSink, ClientTransport, ClientTuple, ShardedAllocationTable};
+use crate::usage::{
+    HttpUsageReporter, NoopUsageReporter, UsageReporter, spawn_usage_reporter_loop,
+};
+
+/// Bounded outgoing frame queue depth per TCP 443 fallback client connection.
+const TCP_CLIENT_SEND_QUEUE_DEPTH: usize = 256;
+
+/// Running `velpane-relay` instance handle exposing bound addresses and lifecycle controls.
+pub struct RunningRelay {
+    udp_local_addr: SocketAddr,
+    tcp_local_addr: SocketAddr,
+    internal_local_addr: SocketAddr,
+    engine: Arc<RelayProtocolEngine>,
+    shutdown: CancellationToken,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for RunningRelay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunningRelay")
+            .field("udp_local_addr", &self.udp_local_addr)
+            .field("tcp_local_addr", &self.tcp_local_addr)
+            .field("internal_local_addr", &self.internal_local_addr)
+            .finish()
+    }
+}
+
+/// Sandbox-compatible loopback relay harness running the identical `RelayProtocolEngine`,
+/// TCP 443 stream framer, and `axum` internal HTTP control router over `VirtualUdpNetwork`
+/// and OS kernel `UnixStream::pair()` sockets.
+#[cfg(unix)]
+pub struct VirtualRelayHarness {
+    /// Active relay node handle.
+    pub relay: RunningRelay,
+    /// Shared virtual UDP datagram switch.
+    pub udp_net: Arc<VirtualUdpNetwork>,
+    tcp_connector: VirtualStreamConnector,
+    internal_http_connector: VirtualStreamConnector,
+    next_client_port: AtomicU16,
+}
+
+#[cfg(unix)]
+impl VirtualRelayHarness {
+    /// Binds a new client or peer virtual UDP socket on `127.0.0.1:<ephemeral>`.
+    pub fn bind_udp(&self) -> io::Result<crate::loopback::VirtualUdpSocket> {
+        self.udp_net
+            .bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+    }
+
+    /// Opens an OS kernel `UnixStream` connected directly to the relay's TCP 443 fallback listener.
+    pub async fn connect_tcp_443(&self) -> io::Result<tokio::net::UnixStream> {
+        let port = self.next_client_port.fetch_add(1, Ordering::Relaxed);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        self.tcp_connector.connect_from(addr).await
+    }
+
+    /// Opens an OS kernel `UnixStream` connected directly to the relay's internal HTTP server
+    /// (`/healthz`, `/metrics`, `POST /internal/v1/revoke`, `POST /internal/v1/quota`).
+    pub async fn connect_internal_http(&self) -> io::Result<tokio::net::UnixStream> {
+        let port = self.next_client_port.fetch_add(1, Ordering::Relaxed);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        self.internal_http_connector.connect_from(addr).await
+    }
+}
+
+impl RunningRelay {
+    /// Starts a complete `velpane-relay` node with the default OS `SystemClock`.
+    pub async fn start(config: RelayConfig) -> Result<Self, RelayError> {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+        let reporter: Arc<dyn UsageReporter> = if let Some(ref url) = config.usage_report_url {
+            let http = HttpUsageReporter::from_http_url(url, config.control_token.clone())
+                .map_err(|reason| {
+                    RelayError::Config(crate::error::ConfigError::InvalidParameter { reason })
+                })?;
+            Arc::new(http)
+        } else {
+            Arc::new(NoopUsageReporter)
+        };
+        Self::start_with_deps(config, clock, reporter).await
+    }
+
+    /// Starts a `velpane-relay` node with custom `Clock` and `UsageReporter` dependencies.
+    pub async fn start_with_deps(
+        config: RelayConfig,
+        clock: Arc<dyn Clock>,
+        usage_reporter: Arc<dyn UsageReporter>,
+    ) -> Result<Self, RelayError> {
+        let started_at_mono_ns = clock.now_monotonic_ns();
+        let metrics = Arc::new(RelayMetrics::new());
+        let table = Arc::new(ShardedAllocationTable::new(
+            config.max_allocations,
+            config.video_throttle_bps,
+            Arc::clone(&clock),
+            Arc::clone(&metrics),
+        ));
+        let authenticator = RelayAuthenticator::new(
+            config.realm.clone(),
+            config.auth_mode.clone(),
+            Arc::clone(&clock),
+        );
+        let engine = Arc::new(RelayProtocolEngine::new(
+            authenticator,
+            Arc::clone(&table),
+            Arc::clone(&metrics),
+            Arc::clone(&clock),
+            config.region.clone(),
+            config.relay_public_ip,
+            config.relay_port_range,
+        ));
+
+        let udp_std = bind_tuned_udp_std(config.udp_bind, true)?;
+        let udp_socket = Arc::new(RelayUdpSocket::Os(UdpSocket::from_std(udp_std)?));
+        let udp_local_addr = udp_socket.local_addr()?;
+
+        let tcp_listener = TcpListener::bind(config.tcp_bind).await?;
+        let tcp_local_addr = tcp_listener.local_addr()?;
+
+        let internal_listener = TcpListener::bind(config.internal_bind).await?;
+        let internal_local_addr = internal_listener.local_addr()?;
+
+        let shutdown = CancellationToken::new();
+        let mut tasks = Vec::with_capacity(4);
+
+        tasks.push(spawn_udp_listener_loop(
+            udp_socket,
+            Arc::clone(&engine),
+            shutdown.clone(),
+        ));
+        tasks.push(spawn_tcp_listener_loop(
+            tcp_listener,
+            Arc::clone(&engine),
+            shutdown.clone(),
+        ));
+
+        let control_state = InternalControlState {
+            table: Arc::clone(&table),
+            metrics: Arc::clone(&metrics),
+            clock: Arc::clone(&clock),
+            started_at_mono_ns,
+            region: config.region.clone(),
+            latest_known_version: config.latest_known_version.clone(),
+            control_token: config.control_token.clone(),
+        };
+        let router = build_internal_router(control_state);
+        let internal_cancel = shutdown.clone();
+        tasks.push(tokio::spawn(async move {
+            let _ = axum::serve(internal_listener, router)
+                .with_graceful_shutdown(async move {
+                    internal_cancel.cancelled().await;
+                })
+                .await;
+        }));
+
+        tasks.push(spawn_usage_reporter_loop(
+            Arc::clone(&table),
+            Arc::clone(&metrics),
+            Arc::clone(&clock),
+            config.region.clone(),
+            Duration::from_secs(config.usage_report_interval_secs),
+            usage_reporter,
+            shutdown.clone(),
+        ));
+
+        Ok(Self {
+            udp_local_addr,
+            tcp_local_addr,
+            internal_local_addr,
+            engine,
+            shutdown,
+            tasks,
+        })
+    }
+
+    /// Starts the complete `velpane-relay` stack over `VirtualUdpNetwork` and OS kernel
+    /// `UnixStream::pair()` listeners for sandbox-compatible E2E wire verification.
+    #[cfg(unix)]
+    pub fn start_virtual_loopback(
+        config: RelayConfig,
+        clock: Arc<dyn Clock>,
+        usage_reporter: Arc<dyn UsageReporter>,
+    ) -> Result<VirtualRelayHarness, RelayError> {
+        let started_at_mono_ns = clock.now_monotonic_ns();
+        let metrics = Arc::new(RelayMetrics::new());
+        let table = Arc::new(ShardedAllocationTable::new(
+            config.max_allocations,
+            config.video_throttle_bps,
+            Arc::clone(&clock),
+            Arc::clone(&metrics),
+        ));
+        let authenticator = RelayAuthenticator::new(
+            config.realm.clone(),
+            config.auth_mode.clone(),
+            Arc::clone(&clock),
+        );
+        let udp_net = Arc::new(VirtualUdpNetwork::new());
+        let engine = Arc::new(RelayProtocolEngine::with_virtual_udp(
+            authenticator,
+            Arc::clone(&table),
+            Arc::clone(&metrics),
+            Arc::clone(&clock),
+            config.region.clone(),
+            config.relay_public_ip,
+            config.relay_port_range,
+            Some(Arc::clone(&udp_net)),
+        ));
+
+        let udp_virt = udp_net.bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3478))?;
+        let udp_local_addr = udp_virt.local_addr();
+        let udp_socket = Arc::new(RelayUdpSocket::Virtual(udp_virt));
+
+        let tcp_local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let (mut tcp_vlistener, tcp_connector) = VirtualStreamListener::bind_pair(tcp_local_addr);
+
+        let internal_local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090);
+        let (internal_vlistener, internal_http_connector) =
+            VirtualStreamListener::bind_pair(internal_local_addr);
+
+        let shutdown = CancellationToken::new();
+        let mut tasks = Vec::with_capacity(4);
+
+        tasks.push(spawn_udp_listener_loop(
+            udp_socket,
+            Arc::clone(&engine),
+            shutdown.clone(),
+        ));
+
+        let tcp_engine = Arc::clone(&engine);
+        let tcp_cancel = shutdown.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = tcp_cancel.cancelled() => break,
+                    maybe_conn = tcp_vlistener.accept_stream() => {
+                        let Some((unix_stream, client_addr)) = maybe_conn else {
+                            break;
+                        };
+                        let (reader, writer) = unix_stream.into_split();
+                        let conn_engine = Arc::clone(&tcp_engine);
+                        let conn_cancel = tcp_cancel.clone();
+                        tokio::spawn(async move {
+                            handle_stream_client_connection(
+                                reader,
+                                writer,
+                                client_addr,
+                                conn_engine,
+                                conn_cancel,
+                            ).await;
+                        });
+                    }
+                }
+            }
+        }));
+
+        let control_state = InternalControlState {
+            table: Arc::clone(&table),
+            metrics: Arc::clone(&metrics),
+            clock: Arc::clone(&clock),
+            started_at_mono_ns,
+            region: config.region.clone(),
+            latest_known_version: config.latest_known_version.clone(),
+            control_token: config.control_token.clone(),
+        };
+        let router = build_internal_router(control_state);
+        let internal_cancel = shutdown.clone();
+        tasks.push(tokio::spawn(async move {
+            let _ = axum::serve(internal_vlistener, router)
+                .with_graceful_shutdown(async move {
+                    internal_cancel.cancelled().await;
+                })
+                .await;
+        }));
+
+        tasks.push(spawn_usage_reporter_loop(
+            Arc::clone(&table),
+            Arc::clone(&metrics),
+            Arc::clone(&clock),
+            config.region,
+            Duration::from_secs(config.usage_report_interval_secs),
+            usage_reporter,
+            shutdown.clone(),
+        ));
+
+        let relay = Self {
+            udp_local_addr,
+            tcp_local_addr,
+            internal_local_addr,
+            engine,
+            shutdown,
+            tasks,
+        };
+        Ok(VirtualRelayHarness {
+            relay,
+            udp_net,
+            tcp_connector,
+            internal_http_connector,
+            next_client_port: AtomicU16::new(51_000),
+        })
+    }
+
+    /// Actual bound UDP listener socket address.
+    #[must_use]
+    pub const fn udp_local_addr(&self) -> SocketAddr {
+        self.udp_local_addr
+    }
+
+    /// Actual bound TCP fallback listener socket address.
+    #[must_use]
+    pub const fn tcp_local_addr(&self) -> SocketAddr {
+        self.tcp_local_addr
+    }
+
+    /// Actual bound internal HTTP `/healthz`, `/metrics`, and control API socket address.
+    #[must_use]
+    pub const fn internal_local_addr(&self) -> SocketAddr {
+        self.internal_local_addr
+    }
+
+    /// Reference to the shared allocation table.
+    #[must_use]
+    pub fn table(&self) -> &Arc<ShardedAllocationTable> {
+        &self.engine.table
+    }
+
+    /// Reference to the lock-free metrics registry.
+    #[must_use]
+    pub fn metrics(&self) -> &Arc<RelayMetrics> {
+        &self.engine.metrics
+    }
+
+    /// Enters graceful drain mode (`SIGUSR1`): stops accepting new TURN allocations while
+    /// allowing existing allocations to continue forwarding smoothly.
+    pub fn enter_drain_mode(&self) {
+        self.engine.metrics.set_draining(true);
+    }
+
+    /// Gracefully stops all listeners, background reporters, and active allocations within `< 2s`.
+    pub async fn shutdown(self) {
+        self.shutdown.cancel();
+        let wait_all = async {
+            for handle in self.tasks {
+                let _ = handle.await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), wait_all).await;
+    }
+}
+
+fn spawn_udp_listener_loop(
+    udp_socket: Arc<RelayUdpSocket>,
+    engine: Arc<RelayProtocolEngine>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut recv_buf = vec![0u8; 65_536];
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                res = udp_socket.recv_from(&mut recv_buf) => {
+                    let Ok((n, client_addr)) = res else {
+                        continue;
+                    };
+                    let tuple = ClientTuple {
+                        transport: ClientTransport::Udp,
+                        client_addr,
+                    };
+                    let sink = ClientSink::Udp {
+                        socket: Arc::clone(&udp_socket),
+                        client_addr,
+                    };
+                    match engine.handle_client_packet(&recv_buf[..n], tuple, &sink).await {
+                        EngineReply::None => {}
+                        EngineReply::StackBinding(buf, len) => {
+                            let _ = udp_socket.send_to(&buf[..len], client_addr).await;
+                        }
+                        EngineReply::Control(resp) => {
+                            let _ = udp_socket.send_to(&resp, client_addr).await;
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn spawn_tcp_listener_loop(
+    tcp_listener: TcpListener,
+    engine: Arc<RelayProtocolEngine>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                accept_res = tcp_listener.accept() => {
+                    let Ok((stream, client_addr)) = accept_res else {
+                        continue;
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let (reader, writer) = stream.into_split();
+                    let conn_engine = Arc::clone(&engine);
+                    let conn_cancel = cancel.clone();
+                    tokio::spawn(async move {
+                        handle_stream_client_connection(
+                            reader,
+                            writer,
+                            client_addr,
+                            conn_engine,
+                            conn_cancel,
+                        ).await;
+                    });
+                }
+            }
+        }
+    })
+}
+
+async fn handle_stream_client_connection<R, W>(
+    mut reader: R,
+    mut writer: W,
+    client_addr: SocketAddr,
+    engine: Arc<RelayProtocolEngine>,
+    server_cancel: CancellationToken,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let tuple = ClientTuple {
+        transport: ClientTransport::Tcp,
+        client_addr,
+    };
+    let (tx, mut rx) = mpsc::channel::<Bytes>(TCP_CLIENT_SEND_QUEUE_DEPTH);
+    let sink = ClientSink::Tcp { tx: tx.clone() };
+    let conn_done = CancellationToken::new();
+
+    let writer_done = conn_done.clone();
+    let writer_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                () = writer_done.cancelled() => break,
+                maybe_frame = rx.recv() => {
+                    let Some(frame) = maybe_frame else {
+                        break;
+                    };
+                    if writer.write_all(&frame).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = writer.shutdown().await;
+    });
+
+    let mut frame_buf = vec![0u8; 65_600];
+    let mut alloc_cancel: Option<CancellationToken> = None;
+
+    loop {
+        let read_res = if let Some(ref ac) = alloc_cancel {
+            tokio::select! {
+                biased;
+                () = server_cancel.cancelled() => break,
+                () = ac.cancelled() => break,
+                r = read_next_tcp_turn_frame(&mut reader, &mut frame_buf) => r,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                () = server_cancel.cancelled() => break,
+                r = read_next_tcp_turn_frame(&mut reader, &mut frame_buf) => r,
+            }
+        };
+
+        let frame_len = match read_res {
+            Ok(Some(len)) => len,
+            Ok(None) => break,
+            Err(_) => {
+                engine.metrics.inc_dropped(DropReason::Malformed);
+                break;
+            }
+        };
+
+        match engine
+            .handle_client_packet(&frame_buf[..frame_len], tuple, &sink)
+            .await
+        {
+            EngineReply::None => {}
+            EngineReply::StackBinding(buf, len) => {
+                if tx.send(Bytes::copy_from_slice(&buf[..len])).await.is_err() {
+                    break;
+                }
+            }
+            EngineReply::Control(resp) => {
+                if alloc_cancel.is_none()
+                    && let Some(alloc) = engine.table.get_allocation(tuple)
+                {
+                    alloc_cancel = Some(alloc.cancel.clone());
+                }
+                if tx.send(Bytes::from(resp)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    conn_done.cancel();
+    engine.table.remove_allocation(tuple);
+    let _ = writer_handle.await;
+}
+
+/// Reads a single RFC 8656 / RFC 8489 stream-framed STUN message or 4-byte-padded `ChannelData`
+/// packet from `reader` into `buf`, validating header length bounds before reading payload bytes.
+async fn read_next_tcp_turn_frame<R>(
+    reader: &mut R,
+    buf: &mut [u8],
+) -> Result<Option<usize>, io::Error>
+where
+    R: AsyncRead + Unpin,
+{
+    let first_byte = match reader.read_u8().await {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    buf[0] = first_byte;
+    reader.read_exact(&mut buf[1..4]).await?;
+
+    match first_byte & 0xC0 {
+        0x00 => {
+            let body_len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
+            if body_len % 4 != 0 || body_len > MAX_STUN_BODY_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid TCP STUN body length",
+                ));
+            }
+            reader.read_exact(&mut buf[4..STUN_HEADER_LEN]).await?;
+            let cookie = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+            if cookie != STUN_MAGIC_COOKIE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid TCP STUN magic cookie",
+                ));
+            }
+            let total_len = STUN_HEADER_LEN + body_len;
+            if total_len > buf.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TCP STUN frame exceeds buffer",
+                ));
+            }
+            if body_len > 0 {
+                reader
+                    .read_exact(&mut buf[STUN_HEADER_LEN..total_len])
+                    .await?;
+            }
+            Ok(Some(total_len))
+        }
+        0x40 => {
+            let channel = u16::from_be_bytes([buf[0], buf[1]]);
+            if !is_valid_channel_number(channel) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid TCP ChannelData channel number",
+                ));
+            }
+            let payload_len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
+            if payload_len > MAX_CHANNEL_DATA_PAYLOAD_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "oversized TCP ChannelData frame",
+                ));
+            }
+            let padded_len = (payload_len + 3) & !3;
+            let wire_total = CHANNEL_DATA_HEADER_LEN + padded_len;
+            if wire_total > buf.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TCP ChannelData exceeds buffer",
+                ));
+            }
+            if padded_len > 0 {
+                reader
+                    .read_exact(&mut buf[CHANNEL_DATA_HEADER_LEN..wire_total])
+                    .await?;
+            }
+            Ok(Some(CHANNEL_DATA_HEADER_LEN + payload_len))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid TCP TURN framing bits",
+        )),
+    }
+}

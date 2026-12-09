@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  rust-check:
+    name: Format, Clippy, License & Secret Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Check licenses and advisories
+        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Run repository hygiene & secret check
+        run: ./scripts/dev.sh check
+
+  rust-test:
+    name: Unit, Property & Loopback E2E Tests
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit and integration tests
+        run: cargo test --all-targets
+
+  container-verify:
+    name: Distroless Container Build
+    runs-on: ubuntu-24.04
+    needs: [rust-check, rust-test]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build distroless image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: ghcr.io/velpane/relay:ci-verify
+      - name: Verify image size under 25 MB
+        run: |
+          SIZE_BYTES=$(docker image inspect ghcr.io/velpane/relay:ci-verify --format='{{.Size}}')
+          echo "Image size: ${SIZE_BYTES} bytes"
+          test "${SIZE_BYTES}" -lt 26214400

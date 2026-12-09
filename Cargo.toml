@@ -1,0 +1,64 @@
+[package]
+name = "velpane-relay"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+description = "Zero-knowledge sub-millisecond STUN and RFC 8656 TURN ciphertext relay"
+repository = "https://github.com/velpane/velpane-relay"
+readme = "README.md"
+keywords = ["turn", "stun", "relay", "webrtc", "zero-knowledge"]
+categories = ["network-programming"]
+
+[lib]
+name = "velpane_relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "velpane-relay"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+arc-swap = "1.7"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
+bytes = "1.9"
+clap = { version = "4.5", features = ["derive", "env"] }
+crc32fast = "1.4"
+hmac = "0.12"
+md-5 = "0.10"
+rand = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+sha2 = "0.10"
+socket2 = { version = "0.5", features = ["all"] }
+subtle = "2.6"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = "0.7"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+proptest = "1.6"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

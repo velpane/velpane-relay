@@ -44,6 +44,28 @@ function ConvertTo-VelpanePercentEncodedKv {
     return $sb.ToString()
 }
 
+function Limit-VelpaneUtf8Bytes {
+    param(
+        [AllowEmptyString()][string]$Text,
+        [int]$MaxUtf8Bytes
+    )
+    if ([string]::IsNullOrEmpty($Text) -or $MaxUtf8Bytes -le 0) {
+        return ''
+    }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+    if ($bytes.Length -le $MaxUtf8Bytes) {
+        return $Text
+    }
+    $count = $MaxUtf8Bytes
+    while ($count -gt 0 -and (($bytes[$count] -band 0xC0) -eq 0x80)) {
+        $count--
+    }
+    if ($count -le 0) {
+        return ''
+    }
+    return [System.Text.Encoding]::UTF8.GetString($bytes, 0, $count)
+}
+
 function Remove-VelpaneControlAndBidi {
     param([string]$Text, [int]$MaxUtf8Bytes)
     if ([string]::IsNullOrEmpty($Text)) {
@@ -52,11 +74,7 @@ function Remove-VelpaneControlAndBidi {
     $clean = [regex]::Replace($Text, '\x1b\[[0-?]*[ -/]*[@-~]', '')
     $clean = [regex]::Replace($clean, '\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?', '')
     $clean = [regex]::Replace($clean, '[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]', '')
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($clean)
-    if ($bytes.Length -le $MaxUtf8Bytes) {
-        return $clean
-    }
-    return [System.Text.Encoding]::UTF8.GetString($bytes, 0, $MaxUtf8Bytes)
+    return Limit-VelpaneUtf8Bytes -Text $clean -MaxUtf8Bytes $MaxUtf8Bytes
 }
 
 function Send-VelpaneOsc7501Beacon {
@@ -117,15 +135,53 @@ function Send-VelpaneOsc7501Beacon {
         $parts.Add('cwd=' + (ConvertTo-VelpanePercentEncodedKv -Value $cwdClean))
     }
 
-    $payload = [string]::Join(';', $parts)
-    $payloadBytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
-    if ($payloadBytes.Length -gt 4096) {
-        $payload = [System.Text.Encoding]::UTF8.GetString($payloadBytes, 0, 4096)
-    }
+    $payload = Limit-VelpaneUtf8Bytes -Text ([string]::Join(';', $parts)) -MaxUtf8Bytes 4096
 
     $esc = [char]0x1B
     $bel = [char]0x07
     [Console]::Write("${esc}]7501;${payload}${bel}")
+}
+
+function Test-VelpaneSecureTokenAcl {
+    param([Parameter(Mandatory = $true)][string]$LiteralPath)
+    if (-not ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)) {
+        return $true
+    }
+    try {
+        $acl = Get-Acl -LiteralPath $LiteralPath -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    $forbiddenSids = @('S-1-1-0', 'S-1-5-32-545', 'S-1-5-11', 'S-1-5-32-546', 'S-1-5-7')
+    $forbiddenNames = @(
+        'Everyone',
+        'BUILTIN\Users',
+        'Users',
+        'NT AUTHORITY\Authenticated Users',
+        'Authenticated Users',
+        'BUILTIN\Guests',
+        'NT AUTHORITY\ANONYMOUS LOGON'
+    )
+    foreach ($ace in $acl.Access) {
+        if ($ace.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+            continue
+        }
+        $identityName = [string]$ace.IdentityReference.Value
+        foreach ($badName in $forbiddenNames) {
+            if ([string]::Equals($identityName, $badName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $false
+            }
+        }
+        try {
+            $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+            if ($forbiddenSids -contains $sid) {
+                return $false
+            }
+        } catch {
+            return $false
+        }
+    }
+    return $true
 }
 
 function Register-VelpaneExternalSession {
@@ -141,9 +197,26 @@ function Register-VelpaneExternalSession {
     if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
         return
     }
+    $parentDir = $item.Directory
+    if ($null -eq $parentDir -or -not $parentDir.Exists) {
+        return
+    }
+    $cursorDir = $parentDir
+    while ($null -ne $cursorDir) {
+        if ($cursorDir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            return
+        }
+        $cursorDir = $cursorDir.Parent
+    }
+    if (-not (Test-VelpaneSecureTokenAcl -LiteralPath $parentDir.FullName)) {
+        return
+    }
+    if (-not (Test-VelpaneSecureTokenAcl -LiteralPath $item.FullName)) {
+        return
+    }
     # Read 256-bit token directly in-process (never passed on process argv).
-    $token = ([System.IO.File]::ReadAllText($tokenPath, [System.Text.Encoding]::UTF8)).Trim()
-    if ($token.Length -lt 32) {
+    $token = ([System.IO.File]::ReadAllText($item.FullName, [System.Text.Encoding]::UTF8)).Trim()
+    if (-not ($token -cmatch '^[\x21-\x7E]{32,512}$')) {
         return
     }
 

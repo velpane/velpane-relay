@@ -224,15 +224,197 @@ fn hooks_syntax_and_manifest_validation() {
         );
     }
 
-    // Verify fish and PowerShell hooks enforce 4096-byte cap and contain zero `eval` or `Invoke-Expression`
+    // Verify fish and PowerShell hooks enforce 4096-byte cap, load-time attach, UTF-8 boundary
+    // backoff, parent ReparsePoint + ACL + printable-ASCII token checks, and zero `eval` / `iex`.
     let fish_txt = fs::read_to_string(&fish_hook).unwrap();
     assert!(fish_txt.contains("4096") && !fish_txt.contains("eval "));
+    assert!(
+        fish_txt.contains("velpane_register_external_session \"session.attach\""),
+        "fish hook must auto-register external terminal session at load time"
+    );
+
     let ps1_txt = fs::read_to_string(&ps1_hook).unwrap();
     assert!(
         ps1_txt.contains("4096")
             && !ps1_txt.contains("Invoke-Expression")
             && !ps1_txt.contains("iex ")
     );
+    assert!(
+        ps1_txt.contains("($bytes[$count] -band 0xC0) -eq 0x80"),
+        "PowerShell hook must back off across UTF-8 continuation bytes so U+FFFD never exceeds 4096B"
+    );
+    assert!(
+        ps1_txt.contains("$cursorDir.Attributes -band [System.IO.FileAttributes]::ReparsePoint"),
+        "PowerShell hook must reject ReparsePoint parent/ancestor directories"
+    );
+    assert!(
+        ps1_txt.contains("$token -cmatch '^[\\x21-\\x7E]{32,512}$'"),
+        "PowerShell hook must enforce printable-ASCII token format"
+    );
+    for required_acl_token in [
+        "Get-Acl -LiteralPath",
+        "S-1-1-0",
+        "S-1-5-32-545",
+        "S-1-5-11",
+    ] {
+        assert!(
+            ps1_txt.contains(required_acl_token),
+            "PowerShell hook missing Windows ACL check token {required_acl_token}"
+        );
+    }
+}
+
+/// Applies Fish shell's exact single-quote unescaping rule (`\\` -> `\`, `\'` -> `'`, all other `\x` verbatim)
+/// to extract every `python3 -c '...'` block from `hooks/shell/velpane-hook.fish`.
+#[cfg(unix)]
+fn extract_fish_single_quoted_python_blocks(fish_source: &str) -> Vec<String> {
+    let marker = "python3 -c '";
+    let mut blocks = Vec::new();
+    let mut rest = fish_source;
+    while let Some(idx) = rest.find(marker) {
+        let after = &rest[idx + marker.len()..];
+        let mut chars = after.chars();
+        let mut out = String::new();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('\'') => out.push('\''),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else if ch == '\'' {
+                closed = true;
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        assert!(
+            closed,
+            "unterminated python3 -c single-quoted block in fish hook"
+        );
+        blocks.push(out);
+        rest = chars.as_str();
+    }
+    blocks
+}
+
+#[cfg(unix)]
+#[test]
+fn fish_hook_unescaped_python_blocks_execute_cleanly_and_enforce_osc7501_and_0600_ipc() {
+    let root = repo_root();
+    let fish_source = fs::read_to_string(root.join("hooks/shell/velpane-hook.fish")).unwrap();
+    let py_blocks = extract_fish_single_quoted_python_blocks(&fish_source);
+    assert_eq!(
+        py_blocks.len(),
+        2,
+        "expected exactly 2 python3 -c blocks in velpane-hook.fish (OSC 7501 emitter + 0600 IPC registrar)"
+    );
+    let osc_py = &py_blocks[0];
+    let ipc_py = &py_blocks[1];
+
+    // 1. Execute unescaped Fish OSC 7501 emitter with embedded OSC (`\x1b]...\x1b\\`), Bidi, C0/C1,
+    //    delimiter injection (`;state=error=1`), and `http://localhost:5173/preview`
+    let osc_out_1 = Command::new("python3")
+        .args([
+            "-c",
+            osc_py,
+            "ready_for_review",
+            "Fish-Agent!",
+            "sid-fish-01",
+            "cargo",
+            "0",
+            "http://localhost:5173/preview",
+            "Done\x1b]0;spoof\x1b\\;state=error=1\u{202e}\u{009c}\x08",
+            "/tmp/workspace",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        osc_out_1.status.success(),
+        "fish OSC 7501 python block failed: {}",
+        String::from_utf8_lossy(&osc_out_1.stderr)
+    );
+    let frames_1 = parse_and_validate_osc7501_frames(&osc_out_1.stdout);
+    assert_eq!(frames_1.len(), 1);
+    assert!(frames_1[0].contains("v=1;state=ready_for_review;agent=fish-agent;sid=sid-fish-01"));
+    assert!(frames_1[0].contains("preview=http://localhost:5173/preview"));
+    assert!(!frames_1[0].contains("spoof"));
+    assert!(!frames_1[0].contains(";state=error"));
+    assert!(frames_1[0].contains("%3Bstate%3Derror%3D1"));
+
+    // 2. Oversized 6000B payload + SSRF `169.254.169.254` preview stripped and bounded `<= 4096B`
+    let big_summary = "Y".repeat(6000);
+    let osc_out_2 = Command::new("python3")
+        .args([
+            "-c",
+            osc_py,
+            "needs_input",
+            "shell",
+            "sid-fish-02",
+            "agy",
+            "",
+            "http://169.254.169.254:80/latest",
+            &big_summary,
+            "/tmp/workspace",
+        ])
+        .output()
+        .unwrap();
+    assert!(osc_out_2.status.success());
+    let frames_2 = parse_and_validate_osc7501_frames(&osc_out_2.stdout);
+    assert_eq!(frames_2.len(), 1);
+    assert!(!frames_2[0].contains("169.254.169.254"));
+    assert!(!frames_2[0].contains("preview="));
+
+    // 3. Execute unescaped Fish IPC registrar against real `0600` FIFO + `0600` token, then verify `0644`/`0666` rejection
+    let env_dir = IsolatedHookDir::new("fish");
+    let ok_ipc = Command::new("python3")
+        .arg("-c")
+        .arg(ipc_py)
+        .arg(&env_dir.sock_fifo)
+        .arg(&env_dir.token_file)
+        .args([
+            "session.attach",
+            "sid-fish-01",
+            "Ghostty",
+            "/tmp/workspace",
+            "4242",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_ipc.status.success(),
+        "fish IPC python block failed: {}",
+        String::from_utf8_lossy(&ok_ipc.stderr)
+    );
+    let msgs = env_dir.drain_fifo_lines();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["method"], "session.attach");
+    assert_eq!(msgs[0]["params"]["label"], "Attached · Ghostty");
+    assert_eq!(msgs[0]["params"]["bearer_token"], TEST_256BIT_TOKEN);
+
+    fs::set_permissions(&env_dir.token_file, fs::Permissions::from_mode(0o644)).unwrap();
+    let bad_tok = Command::new("python3")
+        .arg("-c")
+        .arg(ipc_py)
+        .arg(&env_dir.sock_fifo)
+        .arg(&env_dir.token_file)
+        .args([
+            "session.attach",
+            "sid-fish-01",
+            "Ghostty",
+            "/tmp/workspace",
+            "4242",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_tok.status.success());
+    assert!(env_dir.drain_fifo_lines().is_empty());
 }
 
 #[cfg(unix)]

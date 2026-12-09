@@ -79,18 +79,20 @@ MAX_PAYLOAD = 4096
 CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
 def clean(s, lim):
     s = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", s)
-    s = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?", "", s)
+    s = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\\\)?", "", s)
     return CTRL_RE.sub("", s).encode("utf-8", "ignore")[:lim].decode("utf-8", "ignore")
 def enc(s):
     return "".join(chr(b) if b < 0x80 and (chr(b).isalnum() or chr(b) in "._:/-") else f"%{b:02X}" for b in s.encode("utf-8"))
 state, agent, sid, tool, code, preview, summary, cwd = sys.argv[1:9]
 if state not in {"idle", "working", "needs_input", "ready_for_review", "error"}:
     sys.exit(1)
+agent_clean = re.sub(r"[^a-z0-9._-]", "", agent.lower())[:32] or "shell"
+sid_clean = re.sub(r"[^A-Za-z0-9._:-]", "", sid)[:64] or "vp-shell"
 parts = [
     "v=1",
     f"state={state}",
-    f"agent={re.sub(r\"[^a-z0-9._-]\", \"\", agent.lower())[:32] or \"shell\"}",
-    f"sid={re.sub(r\"[^A-Za-z0-9._:-]\", \"\", sid)[:64] or \"vp-shell\"}",
+    f"agent={agent_clean}",
+    f"sid={sid_clean}",
 ]
 if tool:
     t = clean(tool, 64)
@@ -167,4 +169,13 @@ function _velpane_fish_postexec --on-event fish_postexec
     else
         velpane_osc7501_emit "error" "Command exited with $last_exit" "$last_exit" "$__VELPANE_LAST_TOOL" ""
     end
+end
+
+# Automatically register external terminal session if local `0600` Velpane host daemon socket is active
+set -l __velpane_init_sock "$HOME/.velpane/agent.sock"
+if set -q VELPANE_AGENT_SOCK
+    set __velpane_init_sock "$VELPANE_AGENT_SOCK"
+end
+if test -S "$__velpane_init_sock"; or test -p "$__velpane_init_sock"
+    velpane_register_external_session "session.attach" >/dev/null 2>&1; or true
 end

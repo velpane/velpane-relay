@@ -37,6 +37,12 @@ pub enum DropReason {
     Revoked,
     /// TURN authentication (`401`/`438`) failed.
     AuthFailed,
+    /// Raw TLS `ClientHello` / Handshake record (`0x16 0x03 ...`) arrived on an unencrypted plain TCP listener.
+    UnexpectedTlsRecordOnPlainTcp,
+    /// Invalid, truncated, or untrusted-source HAProxy PROXY Protocol v2 header rejected on TCP.
+    ProxyProtocolRejected,
+    /// TURN `Allocate` request shed by the per-source-IP flood rate limiter.
+    AllocateRateLimited,
 }
 
 /// Lock-free metrics store shared across UDP/TCP workers and internal HTTP `/metrics`.
@@ -60,6 +66,9 @@ pub struct RelayMetrics {
     dropped_malformed: AtomicU64,
     dropped_revoked: AtomicU64,
     dropped_auth_failed: AtomicU64,
+    dropped_unexpected_tls: AtomicU64,
+    dropped_proxy_v2_rejected: AtomicU64,
+    dropped_allocate_rate_limited: AtomicU64,
 
     revocations_total: AtomicU64,
     rtt_probes_total: AtomicU64,
@@ -94,6 +103,9 @@ impl RelayMetrics {
             dropped_malformed: AtomicU64::new(0),
             dropped_revoked: AtomicU64::new(0),
             dropped_auth_failed: AtomicU64::new(0),
+            dropped_unexpected_tls: AtomicU64::new(0),
+            dropped_proxy_v2_rejected: AtomicU64::new(0),
+            dropped_allocate_rate_limited: AtomicU64::new(0),
             revocations_total: AtomicU64::new(0),
             rtt_probes_total: AtomicU64::new(0),
             usage_batches_total: AtomicU64::new(0),
@@ -128,6 +140,9 @@ impl RelayMetrics {
             DropReason::Malformed => &self.dropped_malformed,
             DropReason::Revoked => &self.dropped_revoked,
             DropReason::AuthFailed => &self.dropped_auth_failed,
+            DropReason::UnexpectedTlsRecordOnPlainTcp => &self.dropped_unexpected_tls,
+            DropReason::ProxyProtocolRejected => &self.dropped_proxy_v2_rejected,
+            DropReason::AllocateRateLimited => &self.dropped_allocate_rate_limited,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -165,6 +180,15 @@ impl RelayMetrics {
             DropReason::Malformed => self.dropped_malformed.load(Ordering::Relaxed),
             DropReason::Revoked => self.dropped_revoked.load(Ordering::Relaxed),
             DropReason::AuthFailed => self.dropped_auth_failed.load(Ordering::Relaxed),
+            DropReason::UnexpectedTlsRecordOnPlainTcp => {
+                self.dropped_unexpected_tls.load(Ordering::Relaxed)
+            }
+            DropReason::ProxyProtocolRejected => {
+                self.dropped_proxy_v2_rejected.load(Ordering::Relaxed)
+            }
+            DropReason::AllocateRateLimited => {
+                self.dropped_allocate_rate_limited.load(Ordering::Relaxed)
+            }
         }
     }
 
@@ -295,6 +319,12 @@ impl RelayMetrics {
             ("malformed", DropReason::Malformed),
             ("revoked", DropReason::Revoked),
             ("auth_failed", DropReason::AuthFailed),
+            (
+                "unexpected_tls_on_plain_tcp",
+                DropReason::UnexpectedTlsRecordOnPlainTcp,
+            ),
+            ("proxy_protocol_rejected", DropReason::ProxyProtocolRejected),
+            ("allocate_rate_limited", DropReason::AllocateRateLimited),
         ] {
             let _ = writeln!(
                 out,

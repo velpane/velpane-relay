@@ -31,6 +31,10 @@ pub enum RelayError {
     #[error("control endpoint error: {0}")]
     Control(#[from] ControlError),
 
+    /// HAProxy PROXY Protocol v2 header parsing or upstream trust check failed.
+    #[error("proxy protocol v2 error: {0}")]
+    ProxyV2(#[from] ProxyV2Error),
+
     /// Underlying network or OS I/O error.
     #[error("i/o error: {0}")]
     Io(#[from] io::Error),
@@ -287,6 +291,13 @@ pub enum ConfigError {
         message: String,
     },
 
+    /// Invalid TLS certificate or private key file configuration.
+    #[error("invalid TLS PEM configuration: {reason}")]
+    InvalidTlsConfig {
+        /// Human-readable TLS file or permission validation failure description.
+        reason: &'static str,
+    },
+
     /// Secret validation failed.
     #[error("secret configuration invalid: {0}")]
     Secret(#[from] SecretError),
@@ -310,4 +321,79 @@ pub enum ControlError {
     /// Supplied `billing_entity_id` is empty or contains invalid characters.
     #[error("invalid billing_entity_id")]
     InvalidEntityId,
+}
+
+/// Errors raised when parsing or verifying an HAProxy PROXY Protocol v2 header.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProxyV2Error {
+    /// Upstream TCP peer IP is not a trusted private/loopback or allowlisted L4 proxy.
+    #[error("untrusted PROXY protocol v2 upstream IP {upstream_ip}")]
+    UntrustedUpstream {
+        /// Direct TCP peer IP that attempted to send a PROXY v2 header.
+        upstream_ip: std::net::IpAddr,
+    },
+
+    /// Raw TLS Handshake / `ClientHello` record (`0x16 0x03 ...`) arrived on an unencrypted TCP listener.
+    #[error("unexpected raw TLS record received on plain TCP listener")]
+    UnexpectedTlsRecord,
+
+    /// Header or payload was truncated before the declared byte count.
+    #[error("truncated PROXY protocol v2 header (need {needed} bytes, got {actual})")]
+    Truncated {
+        /// Expected byte count.
+        needed: usize,
+        /// Actual bytes received.
+        actual: usize,
+    },
+
+    /// 12-byte magic signature did not match `\r\n\r\n\0\r\nQUIT\n`.
+    #[error("invalid PROXY protocol v2 binary signature")]
+    InvalidSignature,
+
+    /// Protocol version nibble was not `0x2`.
+    #[error("unsupported PROXY protocol version {version}")]
+    UnsupportedVersion {
+        /// Parsed 4-bit version nibble.
+        version: u8,
+    },
+
+    /// Command nibble was neither `0x0` (`LOCAL`) nor `0x1` (`PROXY`).
+    #[error("unsupported PROXY protocol v2 command 0x{command:x}")]
+    UnsupportedCommand {
+        /// Parsed 4-bit command nibble.
+        command: u8,
+    },
+
+    /// Declared payload length exceeded `MAX_PROXY_V2_PAYLOAD_LEN`.
+    #[error("PROXY protocol v2 payload length {length} exceeds maximum {max}")]
+    PayloadTooLarge {
+        /// Declared payload length.
+        length: usize,
+        /// Maximum permitted payload length.
+        max: usize,
+    },
+
+    /// Unsupported address family or transport protocol combination.
+    #[error("unsupported PROXY protocol v2 family/protocol byte 0x{fam_proto:02x}")]
+    UnsupportedFamilyOrProtocol {
+        /// Raw `fam_proto` header byte.
+        fam_proto: u8,
+    },
+
+    /// Payload length was shorter than required for the address family.
+    #[error("invalid PROXY protocol v2 address block length {length} for 0x{fam_proto:02x}")]
+    InvalidAddressLength {
+        /// Raw `fam_proto` header byte.
+        fam_proto: u8,
+        /// Declared payload length.
+        length: usize,
+    },
+
+    /// Relayed client IP or port was unspecified, multicast, broadcast, or zero.
+    #[error("invalid relayed client address in PROXY protocol v2 header")]
+    InvalidClientAddress,
+
+    /// Trailing Type-Length-Value extension block was truncated or overflowed the header length.
+    #[error("malformed TLV vector in PROXY protocol v2 header")]
+    MalformedTlv,
 }

@@ -106,6 +106,30 @@ struct CliArgs {
     #[arg(long, env = "VELPANE_LATEST_KNOWN_VERSION")]
     latest_known_version: Option<String>,
 
+    /// Accept HAProxy PROXY Protocol v2 binary preambles on `tcp_bind` from trusted L4 TLS terminators.
+    #[arg(long, env = "VELPANE_ACCEPT_PROXY_V2", default_value_t = false)]
+    accept_proxy_protocol_v2: bool,
+
+    /// Comma-separated list of trusted upstream L4 proxy IPs allowed to send PROXY Protocol v2 headers.
+    #[arg(long, env = "VELPANE_TRUSTED_PROXY_IPS", value_delimiter = ',')]
+    trusted_proxy_ips: Vec<IpAddr>,
+
+    /// Path to X.509 certificate chain PEM file validated at startup.
+    #[arg(long, env = "VELPANE_TLS_CERT_PEM")]
+    tls_cert_pem: Option<PathBuf>,
+
+    /// Path to `0600` TLS private key PEM file validated at startup.
+    #[arg(long, env = "VELPANE_TLS_KEY_PEM")]
+    tls_key_pem: Option<PathBuf>,
+
+    /// Per-source-IP sustained TURN `Allocate` rate limit (`requests/sec`).
+    #[arg(long, env = "VELPANE_ALLOCATE_RATE_PER_IP")]
+    allocate_rate_per_ip: Option<u32>,
+
+    /// Per-source-IP TURN `Allocate` burst capacity (`requests`).
+    #[arg(long, env = "VELPANE_ALLOCATE_BURST_PER_IP")]
+    allocate_burst_per_ip: Option<u32>,
+
     /// Validate a `SPEC-20` `velpane-relay://` connection string and exit.
     #[arg(long)]
     validate_uri: Option<String>,
@@ -162,6 +186,12 @@ async fn main() -> anyhow::Result<()> {
         relay_port_min: args.relay_port_min,
         relay_port_max: args.relay_port_max,
         latest_known_version: args.latest_known_version,
+        accept_proxy_protocol_v2: args.accept_proxy_protocol_v2,
+        trusted_proxy_ips: args.trusted_proxy_ips,
+        tls_cert_pem: args.tls_cert_pem,
+        tls_key_pem: args.tls_key_pem,
+        allocate_rate_per_ip: args.allocate_rate_per_ip,
+        allocate_burst_per_ip: args.allocate_burst_per_ip,
     };
 
     let config = base_raw

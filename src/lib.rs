@@ -15,6 +15,8 @@ pub mod loopback;
 pub mod metrics;
 pub mod probe;
 pub mod protocol;
+pub mod proxy_v2;
+pub mod rate_limit;
 pub mod secret;
 pub mod server;
 pub mod stun;
@@ -29,9 +31,10 @@ pub use auth::{
     parse_turn_rest_username,
 };
 pub use clock::{Clock, SystemClock, TestClock};
-pub use config::{RawRelayConfig, RelayConfig};
+pub use config::{RawRelayConfig, RelayConfig, ValidatedTlsConfig, validate_tls_pem_files};
 pub use error::{
-    AuthError, ConfigError, ControlError, FrameError, RelayError, SecretError, UriError,
+    AuthError, ConfigError, ControlError, FrameError, ProxyV2Error, RelayError, SecretError,
+    UriError,
 };
 pub use loopback::{RelayUdpSocket, VirtualUdpNetwork, VirtualUdpSocket};
 pub use metrics::{DropReason, RelayMetrics};
@@ -40,6 +43,14 @@ pub use probe::{
     select_optimal_region, should_migrate_relay_node,
 };
 pub use protocol::{PeerAddressRejection, validate_peer_address};
+pub use proxy_v2::{
+    MAX_PROXY_V2_PAYLOAD_LEN, PROXY_V2_FIXED_HEADER_LEN, PROXY_V2_SIGNATURE, ProxyV2Header,
+    build_proxy_v2_local_header, build_proxy_v2_tcp_header, is_raw_tls_record_prefix,
+    is_trusted_proxy_upstream, parse_proxy_v2_header, read_proxy_v2_from_stream,
+};
+pub use rate_limit::{
+    DEFAULT_ALLOCATE_BURST_PER_IP, DEFAULT_ALLOCATE_RATE_PER_IP_PER_SEC, PerIpAllocateRateLimiter,
+};
 pub use secret::SecretToken;
 pub use server::RunningRelay;
 #[cfg(unix)]

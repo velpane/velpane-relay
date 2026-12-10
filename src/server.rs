@@ -17,12 +17,13 @@ use crate::auth::RelayAuthenticator;
 use crate::clock::{Clock, SystemClock};
 use crate::config::RelayConfig;
 use crate::control::{InternalControlState, build_internal_router};
-use crate::error::RelayError;
+use crate::error::{ProxyV2Error, RelayError};
 use crate::loopback::{RelayUdpSocket, VirtualUdpNetwork};
 #[cfg(unix)]
 use crate::loopback::{VirtualStreamConnector, VirtualStreamListener};
 use crate::metrics::{DropReason, RelayMetrics};
 use crate::protocol::{EngineReply, RelayProtocolEngine, bind_tuned_udp_std};
+use crate::proxy_v2::{ProxyV2Header, is_raw_tls_record_prefix, read_proxy_v2_from_stream};
 use crate::stun::{
     CHANNEL_DATA_HEADER_LEN, MAX_CHANNEL_DATA_PAYLOAD_LEN, MAX_STUN_BODY_LEN, STUN_HEADER_LEN,
     STUN_MAGIC_COOKIE, is_valid_channel_number,
@@ -34,6 +35,12 @@ use crate::usage::{
 
 /// Bounded outgoing frame queue depth per TCP 443 fallback client connection.
 const TCP_CLIENT_SEND_QUEUE_DEPTH: usize = 256;
+
+#[derive(Clone)]
+struct TcpListenerSecurityOptions {
+    accept_proxy_protocol_v2: bool,
+    trusted_proxy_ips: Arc<[IpAddr]>,
+}
 
 /// Running `velpane-relay` instance handle exposing bound addresses and lifecycle controls.
 pub struct RunningRelay {
@@ -84,6 +91,15 @@ impl VirtualRelayHarness {
         self.tcp_connector.connect_from(addr).await
     }
 
+    /// Opens an OS kernel `UnixStream` to the TCP 443 listener originating from `peer_addr`
+    /// (used to verify trusted vs untrusted PROXY protocol v2 upstream IPs).
+    pub async fn connect_tcp_443_from(
+        &self,
+        peer_addr: SocketAddr,
+    ) -> io::Result<tokio::net::UnixStream> {
+        self.tcp_connector.connect_from(peer_addr).await
+    }
+
     /// Opens an OS kernel `UnixStream` connected directly to the relay's internal HTTP server
     /// (`/healthz`, `/metrics`, `POST /internal/v1/revoke`, `POST /internal/v1/quota`).
     pub async fn connect_internal_http(&self) -> io::Result<tokio::net::UnixStream> {
@@ -128,16 +144,24 @@ impl RunningRelay {
             config.auth_mode.clone(),
             Arc::clone(&clock),
         );
-        let engine = Arc::new(RelayProtocolEngine::new(
-            authenticator,
-            Arc::clone(&table),
-            Arc::clone(&metrics),
-            Arc::clone(&clock),
-            config.region.clone(),
-            config.relay_public_ip,
-            config.allow_private_peers,
-            config.relay_port_range,
-        ));
+        let engine = Arc::new(
+            RelayProtocolEngine::new(
+                authenticator,
+                Arc::clone(&table),
+                Arc::clone(&metrics),
+                Arc::clone(&clock),
+                config.region.clone(),
+                config.relay_public_ip,
+                config.allow_private_peers,
+                config.relay_port_range,
+            )
+            .with_allocate_rate_limit(config.allocate_rate_per_ip, config.allocate_burst_per_ip),
+        );
+
+        let tcp_security = TcpListenerSecurityOptions {
+            accept_proxy_protocol_v2: config.accept_proxy_protocol_v2,
+            trusted_proxy_ips: Arc::from(config.trusted_proxy_ips.into_boxed_slice()),
+        };
 
         let udp_std = bind_tuned_udp_std(config.udp_bind, true)?;
         let udp_socket = Arc::new(RelayUdpSocket::Os(UdpSocket::from_std(udp_std)?));
@@ -160,6 +184,7 @@ impl RunningRelay {
         tasks.push(spawn_tcp_listener_loop(
             tcp_listener,
             Arc::clone(&engine),
+            tcp_security,
             shutdown.clone(),
         ));
 
@@ -224,17 +249,25 @@ impl RunningRelay {
             Arc::clone(&clock),
         );
         let udp_net = Arc::new(VirtualUdpNetwork::new());
-        let engine = Arc::new(RelayProtocolEngine::with_virtual_udp(
-            authenticator,
-            Arc::clone(&table),
-            Arc::clone(&metrics),
-            Arc::clone(&clock),
-            config.region.clone(),
-            config.relay_public_ip,
-            config.allow_private_peers,
-            config.relay_port_range,
-            Some(Arc::clone(&udp_net)),
-        ));
+        let engine = Arc::new(
+            RelayProtocolEngine::with_virtual_udp(
+                authenticator,
+                Arc::clone(&table),
+                Arc::clone(&metrics),
+                Arc::clone(&clock),
+                config.region.clone(),
+                config.relay_public_ip,
+                config.allow_private_peers,
+                config.relay_port_range,
+                Some(Arc::clone(&udp_net)),
+            )
+            .with_allocate_rate_limit(config.allocate_rate_per_ip, config.allocate_burst_per_ip),
+        );
+
+        let tcp_security = TcpListenerSecurityOptions {
+            accept_proxy_protocol_v2: config.accept_proxy_protocol_v2,
+            trusted_proxy_ips: Arc::from(config.trusted_proxy_ips.into_boxed_slice()),
+        };
 
         let udp_virt = udp_net.bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3478))?;
         let udp_local_addr = udp_virt.local_addr();
@@ -269,6 +302,7 @@ impl RunningRelay {
                         };
                         let (reader, writer) = unix_stream.into_split();
                         let conn_engine = Arc::clone(&tcp_engine);
+                        let conn_sec = tcp_security.clone();
                         let conn_cancel = tcp_cancel.clone();
                         tokio::spawn(async move {
                             handle_stream_client_connection(
@@ -276,6 +310,7 @@ impl RunningRelay {
                                 writer,
                                 client_addr,
                                 conn_engine,
+                                conn_sec,
                                 conn_cancel,
                             ).await;
                         });
@@ -419,6 +454,7 @@ fn spawn_udp_listener_loop(
 fn spawn_tcp_listener_loop(
     tcp_listener: TcpListener,
     engine: Arc<RelayProtocolEngine>,
+    tcp_security: TcpListenerSecurityOptions,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -433,6 +469,7 @@ fn spawn_tcp_listener_loop(
                     let _ = stream.set_nodelay(true);
                     let (reader, writer) = stream.into_split();
                     let conn_engine = Arc::clone(&engine);
+                    let conn_sec = tcp_security.clone();
                     let conn_cancel = cancel.clone();
                     tokio::spawn(async move {
                         handle_stream_client_connection(
@@ -440,6 +477,7 @@ fn spawn_tcp_listener_loop(
                             writer,
                             client_addr,
                             conn_engine,
+                            conn_sec,
                             conn_cancel,
                         ).await;
                     });
@@ -449,19 +487,66 @@ fn spawn_tcp_listener_loop(
     })
 }
 
+enum TcpFrameReadError {
+    UnexpectedTlsRecord,
+    Malformed,
+}
+
 async fn handle_stream_client_connection<R, W>(
     mut reader: R,
     mut writer: W,
-    client_addr: SocketAddr,
+    peer_addr: SocketAddr,
     engine: Arc<RelayProtocolEngine>,
+    tcp_security: TcpListenerSecurityOptions,
     server_cancel: CancellationToken,
 ) where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    let effective_client_addr = if tcp_security.accept_proxy_protocol_v2 {
+        let proxy_res = tokio::select! {
+            biased;
+            () = server_cancel.cancelled() => return,
+            r = read_proxy_v2_from_stream(&mut reader, peer_addr, &tcp_security.trusted_proxy_ips) => r,
+        };
+        match proxy_res {
+            Ok(None) => {
+                let _ = writer.shutdown().await;
+                return;
+            }
+            Ok(Some(ProxyV2Header::Local)) => peer_addr,
+            Ok(Some(ProxyV2Header::Proxy { client_addr, .. })) => client_addr,
+            Err(ProxyV2Error::UnexpectedTlsRecord) => {
+                engine
+                    .metrics
+                    .inc_dropped(DropReason::UnexpectedTlsRecordOnPlainTcp);
+                tracing::warn!(
+                    upstream = %peer_addr,
+                    "rejected raw TLS ClientHello on plain TCP listener expecting PROXY protocol v2"
+                );
+                let _ = writer.shutdown().await;
+                return;
+            }
+            Err(err) => {
+                engine
+                    .metrics
+                    .inc_dropped(DropReason::ProxyProtocolRejected);
+                tracing::warn!(
+                    upstream = %peer_addr,
+                    reason = %err,
+                    "rejected invalid or untrusted PROXY protocol v2 connection"
+                );
+                let _ = writer.shutdown().await;
+                return;
+            }
+        }
+    } else {
+        peer_addr
+    };
+
     let tuple = ClientTuple {
         transport: ClientTransport::Tcp,
-        client_addr,
+        client_addr: effective_client_addr,
     };
     let (tx, mut rx) = mpsc::channel::<Bytes>(TCP_CLIENT_SEND_QUEUE_DEPTH);
     let sink = ClientSink::Tcp { tx: tx.clone() };
@@ -508,7 +593,17 @@ async fn handle_stream_client_connection<R, W>(
         let frame_len = match read_res {
             Ok(Some(len)) => len,
             Ok(None) => break,
-            Err(_) => {
+            Err(TcpFrameReadError::UnexpectedTlsRecord) => {
+                engine
+                    .metrics
+                    .inc_dropped(DropReason::UnexpectedTlsRecordOnPlainTcp);
+                tracing::warn!(
+                    client = %effective_client_addr,
+                    "rejected raw TLS ClientHello arriving on unencrypted TCP TURN listener"
+                );
+                break;
+            }
+            Err(TcpFrameReadError::Malformed) => {
                 engine.metrics.inc_dropped(DropReason::Malformed);
                 break;
             }
@@ -547,82 +642,84 @@ async fn handle_stream_client_connection<R, W>(
 async fn read_next_tcp_turn_frame<R>(
     reader: &mut R,
     buf: &mut [u8],
-) -> Result<Option<usize>, io::Error>
+) -> Result<Option<usize>, TcpFrameReadError>
 where
     R: AsyncRead + Unpin,
 {
     let first_byte = match reader.read_u8().await {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+        Err(_) => return Err(TcpFrameReadError::Malformed),
     };
     buf[0] = first_byte;
-    reader.read_exact(&mut buf[1..4]).await?;
+    reader
+        .read_exact(&mut buf[1..4])
+        .await
+        .map_err(|_| TcpFrameReadError::Malformed)?;
+
+    // Detect raw TLS Handshake / ClientHello (`0x16 0x03 0x00..=0x04 <len_hi> <len_lo>`) arriving
+    // on an unencrypted TCP listener (e.g. misconfigured upstream L4 TLS passthrough).
+    if first_byte == 0x16 && buf[1] == 0x03 && buf[2] <= 0x04 {
+        match reader.read_u8().await {
+            Ok(len_lo) => {
+                buf[4] = len_lo;
+                if is_raw_tls_record_prefix(&buf[..5]) {
+                    return Err(TcpFrameReadError::UnexpectedTlsRecord);
+                }
+            }
+            Err(_) => return Err(TcpFrameReadError::UnexpectedTlsRecord),
+        }
+        return Err(TcpFrameReadError::Malformed);
+    }
 
     match first_byte & 0xC0 {
         0x00 => {
             let body_len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
             if body_len % 4 != 0 || body_len > MAX_STUN_BODY_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid TCP STUN body length",
-                ));
+                return Err(TcpFrameReadError::Malformed);
             }
-            reader.read_exact(&mut buf[4..STUN_HEADER_LEN]).await?;
+            reader
+                .read_exact(&mut buf[4..STUN_HEADER_LEN])
+                .await
+                .map_err(|_| TcpFrameReadError::Malformed)?;
             let cookie = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
             if cookie != STUN_MAGIC_COOKIE {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid TCP STUN magic cookie",
-                ));
+                return Err(TcpFrameReadError::Malformed);
             }
             let total_len = STUN_HEADER_LEN + body_len;
             if total_len > buf.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "TCP STUN frame exceeds buffer",
-                ));
+                return Err(TcpFrameReadError::Malformed);
             }
             if body_len > 0 {
                 reader
                     .read_exact(&mut buf[STUN_HEADER_LEN..total_len])
-                    .await?;
+                    .await
+                    .map_err(|_| TcpFrameReadError::Malformed)?;
             }
             Ok(Some(total_len))
         }
         0x40 => {
             let channel = u16::from_be_bytes([buf[0], buf[1]]);
             if !is_valid_channel_number(channel) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid TCP ChannelData channel number",
-                ));
+                return Err(TcpFrameReadError::Malformed);
             }
             let payload_len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
             if payload_len > MAX_CHANNEL_DATA_PAYLOAD_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "oversized TCP ChannelData frame",
-                ));
+                return Err(TcpFrameReadError::Malformed);
             }
             let padded_len = (payload_len + 3) & !3;
             let wire_total = CHANNEL_DATA_HEADER_LEN + padded_len;
             if wire_total > buf.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "TCP ChannelData exceeds buffer",
-                ));
+                return Err(TcpFrameReadError::Malformed);
             }
             if padded_len > 0 {
                 reader
                     .read_exact(&mut buf[CHANNEL_DATA_HEADER_LEN..wire_total])
-                    .await?;
+                    .await
+                    .map_err(|_| TcpFrameReadError::Malformed)?;
             }
             Ok(Some(CHANNEL_DATA_HEADER_LEN + payload_len))
         }
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid TCP TURN framing bits",
-        )),
+        _ => Err(TcpFrameReadError::Malformed),
     }
 }

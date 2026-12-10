@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::is_valid_entity_id;
 use crate::clock::Clock;
-use crate::metrics::RelayMetrics;
+use crate::metrics::{DropReason, RelayMetrics};
 use crate::secret::SecretToken;
 use crate::table::ShardedAllocationTable;
 use crate::throttle::DEFAULT_VIDEO_SOFT_THROTTLE_BPS;
@@ -53,6 +53,9 @@ pub struct HealthzResponse {
     pub active_allocations: u64,
     /// Node uptime in seconds.
     pub uptime_secs: u64,
+    /// Diagnostic count of raw TLS `ClientHello` records rejected on an unencrypted TCP listener.
+    #[serde(default)]
+    pub unexpected_tls_on_plain_tcp: u64,
 }
 
 /// Request payload for `POST /internal/v1/revoke`.
@@ -143,6 +146,9 @@ async fn handle_healthz(State(state): State<InternalControlState>) -> Json<Healt
         region: state.region.clone(),
         active_allocations: state.table.active_allocations(),
         uptime_secs: elapsed_ns / 1_000_000_000,
+        unexpected_tls_on_plain_tcp: state
+            .metrics
+            .dropped_packets(DropReason::UnexpectedTlsRecordOnPlainTcp),
     })
 }
 

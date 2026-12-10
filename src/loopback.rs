@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio::net::UnixStream;
 
 /// Bounded per-socket virtual UDP datagram receive queue depth.
-const VIRTUAL_UDP_QUEUE_DEPTH: usize = 512;
+const VIRTUAL_UDP_QUEUE_DEPTH: usize = 8_192;
 
 /// Zero-overhead datagram socket wrapper supporting both real OS `UdpSocket` and
 /// sandbox-safe `VirtualUdpSocket`.
@@ -208,7 +208,7 @@ impl VirtualStreamListener {
     /// Creates a linked `(VirtualStreamListener, VirtualStreamConnector)` pair at `local_addr`.
     #[must_use]
     pub fn bind_pair(local_addr: SocketAddr) -> (Self, VirtualStreamConnector) {
-        let (tx, rx) = mpsc::channel(128);
+        let (tx, rx) = mpsc::channel(1_024);
         (
             Self { local_addr, rx },
             VirtualStreamConnector { local_addr, tx },

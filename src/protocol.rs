@@ -14,6 +14,7 @@ use crate::error::AuthError;
 use crate::loopback::{RelayUdpSocket, VirtualUdpNetwork};
 use crate::metrics::{DropReason, RelayMetrics};
 use crate::probe::RttProbeReply;
+use crate::rate_limit::PerIpAllocateRateLimiter;
 use crate::stun::{
     ATTR_DATA, ATTR_LIFETIME, ATTR_NONCE, ATTR_REALM, ATTR_XOR_MAPPED_ADDRESS,
     ATTR_XOR_PEER_ADDRESS, ATTR_XOR_RELAYED_ADDRESS, MSG_ALLOCATE_REQUEST, MSG_BINDING_REQUEST,
@@ -63,6 +64,8 @@ pub struct RelayProtocolEngine {
     virtual_udp: Option<Arc<VirtualUdpNetwork>>,
     /// Monotonic port cursor when `relay_port_range` is configured.
     port_cursor: AtomicU64,
+    /// Sharded per-source-IP token-bucket flood limiter gating `Allocate` requests.
+    pub allocate_limiter: PerIpAllocateRateLimiter,
 }
 
 /// Rejection classification when validating a TURN `XOR-PEER-ADDRESS` (`RFC 8656 §9.1 / §21.1.3`).
@@ -215,7 +218,15 @@ impl RelayProtocolEngine {
             relay_port_range,
             virtual_udp,
             port_cursor: AtomicU64::new(0),
+            allocate_limiter: PerIpAllocateRateLimiter::default(),
         }
+    }
+
+    /// Configures custom per-source-IP sustained `Allocate` rate and burst limits.
+    #[must_use]
+    pub fn with_allocate_rate_limit(mut self, rate_per_sec: u32, burst_requests: u32) -> Self {
+        self.allocate_limiter = PerIpAllocateRateLimiter::new(rate_per_sec, burst_requests);
+        self
     }
 
     /// Processes a single incoming client packet (`ChannelData` or STUN/TURN message).
@@ -330,13 +341,25 @@ impl RelayProtocolEngine {
                     .await;
                 EngineReply::None
             }
-            MSG_ALLOCATE_REQUEST
-            | MSG_REFRESH_REQUEST
-            | MSG_CREATE_PERMISSION_REQUEST
-            | MSG_CHANNEL_BIND_REQUEST => EngineReply::Control(
-                self.handle_authenticated_turn_request(pkt, &attrs, tuple, client_sink)
-                    .await,
-            ),
+            MSG_ALLOCATE_REQUEST => {
+                if !self
+                    .allocate_limiter
+                    .try_admit(tuple.client_addr.ip(), recv_mono_ns / 1_000)
+                {
+                    self.metrics.inc_dropped(DropReason::AllocateRateLimited);
+                    return EngineReply::None;
+                }
+                EngineReply::Control(
+                    self.handle_authenticated_turn_request(pkt, &attrs, tuple, client_sink)
+                        .await,
+                )
+            }
+            MSG_REFRESH_REQUEST | MSG_CREATE_PERMISSION_REQUEST | MSG_CHANNEL_BIND_REQUEST => {
+                EngineReply::Control(
+                    self.handle_authenticated_turn_request(pkt, &attrs, tuple, client_sink)
+                        .await,
+                )
+            }
             _ => {
                 if is_stun_request(pkt.msg_type) {
                     EngineReply::Control(build_unauthenticated_error(

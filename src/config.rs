@@ -2,17 +2,31 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::Deserialize;
 use zeroize::Zeroize;
 
 use crate::auth::{AuthMode, DEFAULT_MAX_CREDENTIAL_TTL_SECS};
 use crate::error::ConfigError;
+use crate::rate_limit::{DEFAULT_ALLOCATE_BURST_PER_IP, DEFAULT_ALLOCATE_RATE_PER_IP_PER_SEC};
 use crate::secret::SecretToken;
 use crate::throttle::DEFAULT_VIDEO_SOFT_THROTTLE_BPS;
 use crate::uri::RelayConnectionUri;
 use crate::usage::DEFAULT_USAGE_REPORT_INTERVAL_SECS;
+
+/// Startup-validated PEM certificate chain and `0600` private key paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedTlsConfig {
+    /// Path to the validated X.509 PEM certificate chain file.
+    pub cert_pem_path: PathBuf,
+    /// Path to the validated `0600` PEM private key file.
+    pub key_pem_path: PathBuf,
+    /// Number of valid `CERTIFICATE` PEM blocks discovered in `cert_pem_path`.
+    pub certificate_count: usize,
+}
 
 /// Validated runtime configuration driving a `velpane-relay` node.
 #[derive(Debug, Clone)]
@@ -55,6 +69,16 @@ pub struct RelayConfig {
     pub relay_port_range: Option<(u16, u16)>,
     /// Optional latest known semantic version used to surface update availability in logs and `/healthz`.
     pub latest_known_version: Option<String>,
+    /// Whether `tcp_bind` expects an HAProxy PROXY Protocol v2 binary preamble from trusted L4 TLS terminators.
+    pub accept_proxy_protocol_v2: bool,
+    /// Additional allowlisted upstream proxy IPs permitted to send PROXY Protocol v2 headers.
+    pub trusted_proxy_ips: Vec<IpAddr>,
+    /// Optional startup-validated TLS PEM certificate and private key configuration.
+    pub tls_config: Option<ValidatedTlsConfig>,
+    /// Per-source-IP sustained TURN `Allocate` request rate limit (`requests/sec`).
+    pub allocate_rate_per_ip: u32,
+    /// Per-source-IP TURN `Allocate` burst capacity (`requests`).
+    pub allocate_burst_per_ip: u32,
 }
 
 /// Raw unvalidated configuration loaded from CLI flags, environment variables, or TOML file.
@@ -112,6 +136,20 @@ pub struct RawRelayConfig {
     pub relay_port_max: Option<u16>,
     /// Optional latest known upstream semantic version.
     pub latest_known_version: Option<String>,
+    /// Expect HAProxy PROXY Protocol v2 binary preamble on accepted `tcp_bind` connections.
+    #[serde(default)]
+    pub accept_proxy_protocol_v2: bool,
+    /// Additional allowlisted upstream proxy IPs trusted for PROXY Protocol v2 headers.
+    #[serde(default)]
+    pub trusted_proxy_ips: Vec<IpAddr>,
+    /// Optional path to X.509 certificate chain PEM file (`VELPANE_TLS_CERT_PEM`).
+    pub tls_cert_pem: Option<PathBuf>,
+    /// Optional path to `0600` TLS private key PEM file (`VELPANE_TLS_KEY_PEM`).
+    pub tls_key_pem: Option<PathBuf>,
+    /// Optional per-IP sustained `Allocate` rate limit (`requests/sec`).
+    pub allocate_rate_per_ip: Option<u32>,
+    /// Optional per-IP `Allocate` burst allowance (`requests`).
+    pub allocate_burst_per_ip: Option<u32>,
 }
 
 impl RawRelayConfig {
@@ -178,6 +216,25 @@ impl RawRelayConfig {
                 .latest_known_version
                 .take()
                 .or_else(|| self.latest_known_version.take()),
+            accept_proxy_protocol_v2: overrides.accept_proxy_protocol_v2
+                || self.accept_proxy_protocol_v2,
+            trusted_proxy_ips: if overrides.trusted_proxy_ips.is_empty() {
+                std::mem::take(&mut self.trusted_proxy_ips)
+            } else {
+                std::mem::take(&mut overrides.trusted_proxy_ips)
+            },
+            tls_cert_pem: overrides
+                .tls_cert_pem
+                .take()
+                .or_else(|| self.tls_cert_pem.take()),
+            tls_key_pem: overrides
+                .tls_key_pem
+                .take()
+                .or_else(|| self.tls_key_pem.take()),
+            allocate_rate_per_ip: overrides.allocate_rate_per_ip.or(self.allocate_rate_per_ip),
+            allocate_burst_per_ip: overrides
+                .allocate_burst_per_ip
+                .or(self.allocate_burst_per_ip),
         }
     }
 
@@ -333,6 +390,35 @@ impl RawRelayConfig {
             });
         }
 
+        let tls_config = match (self.tls_cert_pem.take(), self.tls_key_pem.take()) {
+            (None, None) => None,
+            (Some(cert_path), Some(key_path)) => {
+                Some(validate_tls_pem_files(&cert_path, &key_path)?)
+            }
+            _ => {
+                return Err(ConfigError::InvalidTlsConfig {
+                    reason: "both tls_cert_pem and tls_key_pem must be specified together",
+                });
+            }
+        };
+
+        let allocate_rate_per_ip = self
+            .allocate_rate_per_ip
+            .unwrap_or(DEFAULT_ALLOCATE_RATE_PER_IP_PER_SEC);
+        if allocate_rate_per_ip == 0 {
+            return Err(ConfigError::InvalidParameter {
+                reason: "allocate_rate_per_ip must be >= 1",
+            });
+        }
+        let allocate_burst_per_ip = self
+            .allocate_burst_per_ip
+            .unwrap_or(DEFAULT_ALLOCATE_BURST_PER_IP);
+        if allocate_burst_per_ip == 0 {
+            return Err(ConfigError::InvalidParameter {
+                reason: "allocate_burst_per_ip must be >= 1",
+            });
+        }
+
         Ok(RelayConfig {
             udp_bind,
             tcp_bind,
@@ -353,6 +439,11 @@ impl RawRelayConfig {
             usage_report_interval_secs,
             relay_port_range,
             latest_known_version: self.latest_known_version.take().filter(|s| !s.is_empty()),
+            accept_proxy_protocol_v2: self.accept_proxy_protocol_v2,
+            trusted_proxy_ips: std::mem::take(&mut self.trusted_proxy_ips),
+            tls_config,
+            allocate_rate_per_ip,
+            allocate_burst_per_ip,
         })
     }
 }
@@ -362,6 +453,204 @@ fn is_internal_safe_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
     }
+}
+
+/// Validates `--tls-cert-pem` and `--tls-key-pem` on disk at startup (verifying PEM structure,
+/// ASN.1 DER base64 integrity, non-empty certificate chain, and `0600` private key permissions on Unix).
+pub fn validate_tls_pem_files(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<ValidatedTlsConfig, ConfigError> {
+    let cert_meta = std::fs::metadata(cert_path).map_err(|_| ConfigError::InvalidTlsConfig {
+        reason: "failed to stat tls_cert_pem file",
+    })?;
+    if !cert_meta.is_file() || cert_meta.len() == 0 || cert_meta.len() > 1_048_576 {
+        return Err(ConfigError::InvalidTlsConfig {
+            reason: "tls_cert_pem must be a non-empty regular file <= 1 MiB",
+        });
+    }
+    let cert_pem =
+        std::fs::read_to_string(cert_path).map_err(|_| ConfigError::InvalidTlsConfig {
+            reason: "failed to read tls_cert_pem as UTF-8 PEM",
+        })?;
+    let certificate_count = validate_certificate_chain_pem_str(&cert_pem)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sym_meta =
+            std::fs::symlink_metadata(key_path).map_err(|_| ConfigError::InvalidTlsConfig {
+                reason: "failed to stat tls_key_pem file",
+            })?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+            return Err(ConfigError::InvalidTlsConfig {
+                reason: "tls_key_pem must be a regular file (symlinks are rejected)",
+            });
+        }
+        if sym_meta.len() == 0 || sym_meta.len() > 262_144 {
+            return Err(ConfigError::InvalidTlsConfig {
+                reason: "tls_key_pem must be non-empty and <= 256 KiB",
+            });
+        }
+        let mode = sym_meta.permissions().mode() & 0o777;
+        if (mode & 0o177) != 0 || (mode & 0o400) == 0 {
+            return Err(ConfigError::InvalidTlsConfig {
+                reason: "tls_key_pem on Unix must enforce 0600 permissions (no group, world, or execute bits)",
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let key_meta = std::fs::metadata(key_path).map_err(|_| ConfigError::InvalidTlsConfig {
+            reason: "failed to stat tls_key_pem file",
+        })?;
+        if !key_meta.is_file() || key_meta.len() == 0 || key_meta.len() > 262_144 {
+            return Err(ConfigError::InvalidTlsConfig {
+                reason: "tls_key_pem must be a non-empty regular file <= 256 KiB",
+            });
+        }
+    }
+
+    let mut key_pem =
+        std::fs::read_to_string(key_path).map_err(|_| ConfigError::InvalidTlsConfig {
+            reason: "failed to read tls_key_pem as UTF-8 PEM",
+        })?;
+    let key_validation = validate_private_key_pem_str(&key_pem);
+    key_pem.zeroize();
+    key_validation?;
+
+    Ok(ValidatedTlsConfig {
+        cert_pem_path: cert_path.to_path_buf(),
+        key_pem_path: key_path.to_path_buf(),
+        certificate_count,
+    })
+}
+
+fn validate_certificate_chain_pem_str(pem: &str) -> Result<usize, ConfigError> {
+    let mut in_cert = false;
+    let mut b64_buf = String::new();
+    let mut cert_count = 0usize;
+
+    for raw_line in pem.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "-----BEGIN CERTIFICATE-----" {
+            if in_cert {
+                return Err(ConfigError::InvalidTlsConfig {
+                    reason: "nested BEGIN CERTIFICATE block in tls_cert_pem",
+                });
+            }
+            in_cert = true;
+            b64_buf.clear();
+        } else if line == "-----END CERTIFICATE-----" {
+            if !in_cert {
+                return Err(ConfigError::InvalidTlsConfig {
+                    reason: "unmatched END CERTIFICATE block in tls_cert_pem",
+                });
+            }
+            let der =
+                BASE64_STANDARD
+                    .decode(&b64_buf)
+                    .map_err(|_| ConfigError::InvalidTlsConfig {
+                        reason: "malformed base64 body inside CERTIFICATE PEM block",
+                    })?;
+            // X.509 Certificate is an ASN.1 DER SEQUENCE (tag 0x30).
+            if der.len() < 16 || der[0] != 0x30 {
+                return Err(ConfigError::InvalidTlsConfig {
+                    reason: "decoded CERTIFICATE PEM block is not a valid ASN.1 DER SEQUENCE",
+                });
+            }
+            in_cert = false;
+            cert_count += 1;
+        } else if in_cert {
+            b64_buf.push_str(line);
+        }
+    }
+
+    if in_cert {
+        return Err(ConfigError::InvalidTlsConfig {
+            reason: "unclosed BEGIN CERTIFICATE block in tls_cert_pem",
+        });
+    }
+    if cert_count == 0 {
+        return Err(ConfigError::InvalidTlsConfig {
+            reason: "tls_cert_pem contains no -----BEGIN CERTIFICATE----- block",
+        });
+    }
+    Ok(cert_count)
+}
+
+fn validate_private_key_pem_str(pem: &str) -> Result<(), ConfigError> {
+    if pem.contains("ENCRYPTED") {
+        return Err(ConfigError::InvalidTlsConfig {
+            reason: "encrypted private key PEM is unsupported in non-interactive relay startup",
+        });
+    }
+
+    let mut active_end_marker: Option<&'static str> = None;
+    let mut b64_buf = String::new();
+    let mut key_blocks = 0usize;
+
+    for raw_line in pem.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if active_end_marker.is_none() {
+            let pkcs8_hdr = concat!("-----BEGIN ", "PRIVATE KEY-----");
+            let ec_hdr = concat!("-----BEGIN EC ", "PRIVATE KEY-----");
+            let rsa_hdr = concat!("-----BEGIN RSA ", "PRIVATE KEY-----");
+            active_end_marker = if line == pkcs8_hdr {
+                Some(concat!("-----END ", "PRIVATE KEY-----"))
+            } else if line == ec_hdr {
+                Some(concat!("-----END EC ", "PRIVATE KEY-----"))
+            } else if line == rsa_hdr {
+                Some(concat!("-----END RSA ", "PRIVATE KEY-----"))
+            } else {
+                None
+            };
+            if active_end_marker.is_some() {
+                b64_buf.clear();
+            }
+        } else if Some(line) == active_end_marker {
+            let decoded_res = BASE64_STANDARD.decode(&b64_buf);
+            b64_buf.zeroize();
+            let mut der = decoded_res.map_err(|_| ConfigError::InvalidTlsConfig {
+                reason: "malformed base64 body inside private key PEM block",
+            })?;
+            let valid_asn1 = der.len() >= 16 && der[0] == 0x30;
+            der.zeroize();
+            if !valid_asn1 {
+                return Err(ConfigError::InvalidTlsConfig {
+                    reason: "decoded private key PEM block is not a valid ASN.1 DER SEQUENCE",
+                });
+            }
+            active_end_marker = None;
+            key_blocks += 1;
+        } else if line.starts_with("-----BEGIN ") || line.starts_with("-----END ") {
+            b64_buf.zeroize();
+            return Err(ConfigError::InvalidTlsConfig {
+                reason: "mismatched PEM header/footer markers in tls_key_pem",
+            });
+        } else {
+            b64_buf.push_str(line);
+        }
+    }
+
+    b64_buf.zeroize();
+    if active_end_marker.is_some() {
+        return Err(ConfigError::InvalidTlsConfig {
+            reason: "unclosed private key PEM block in tls_key_pem",
+        });
+    }
+    if key_blocks == 0 {
+        return Err(ConfigError::InvalidTlsConfig {
+            reason: "tls_key_pem contains no supported PRIVATE KEY PEM block",
+        });
+    }
+    Ok(())
 }
 
 impl fmt::Debug for RawRelayConfig {

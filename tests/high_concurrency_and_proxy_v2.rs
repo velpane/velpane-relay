@@ -8,6 +8,10 @@
 //!    (`0x4000`) media packets through `VirtualRelayHarness` with zero `sleep()` calls.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// The socket-level tests below drive the in-memory virtual listener harness, which only exists on
+// Unix. On other platforms the parser, PEM-validation and property tests in this file still run,
+// and the helpers shared with the gated tests are simply unused.
+#![cfg_attr(not(unix), allow(unused_imports, dead_code))]
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -249,6 +253,7 @@ async fn assert_peer_closed<S: AsyncReadExt + Unpin>(stream: &mut S, what: &str)
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn proxy_v2_tcp4_tcp6_real_ip_extraction_spoofing_rejection_and_tls_client_hello_detection() {
     let trusted_public_lb = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));

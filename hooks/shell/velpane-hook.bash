@@ -9,6 +9,8 @@
 #    read directly via `O_NOFOLLOW` (zero CLI argv leakage).
 
 if [ -n "${__VELPANE_HOOK_BASH_LOADED:-}" ]; then
+    # `return` succeeds when the file is sourced; `exit` only runs when it is executed directly.
+    # shellcheck disable=SC2317
     return 0 2>/dev/null || exit 0
 fi
 __VELPANE_HOOK_BASH_LOADED=1

@@ -3,7 +3,7 @@ all-features = true
 
 [advisories]
 version = 2
-db-paths = ["~/.cargo/advisory-db"]
+db-path = "~/.cargo/advisory-db"
 yanked = "deny"
 
 [licenses]

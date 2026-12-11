@@ -4,11 +4,11 @@
 //! then speaks the same RFC 8656 stream framing inside the encrypted channel. TLS here is only a
 //! firewall-traversal wrapper: relayed payloads are already end-to-end encrypted by the peers.
 
-use std::io::BufReader;
 use std::sync::Arc;
 
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::pki_types::pem::{Error as PemError, PemObject};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use zeroize::Zeroize;
 
@@ -25,12 +25,11 @@ pub fn build_tls_acceptor(cfg: &ValidatedTlsConfig) -> Result<TlsAcceptor, Confi
         std::fs::read(&cfg.cert_pem_path).map_err(|_| ConfigError::InvalidTlsConfig {
             reason: "failed to read tls_cert_pem file",
         })?;
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut BufReader::new(cert_bytes.as_slice()))
-            .collect::<Result<_, _>>()
-            .map_err(|_| ConfigError::InvalidTlsConfig {
-                reason: "tls_cert_pem contains an undecodable certificate block",
-            })?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
+        .collect::<Result<_, _>>()
+        .map_err(|_| ConfigError::InvalidTlsConfig {
+            reason: "tls_cert_pem contains an undecodable certificate block",
+        })?;
     if certs.is_empty() {
         return Err(ConfigError::InvalidTlsConfig {
             reason: "tls_cert_pem contains no certificate",
@@ -41,15 +40,16 @@ pub fn build_tls_acceptor(cfg: &ValidatedTlsConfig) -> Result<TlsAcceptor, Confi
         std::fs::read(&cfg.key_pem_path).map_err(|_| ConfigError::InvalidTlsConfig {
             reason: "failed to read tls_key_pem file",
         })?;
-    let key_result = rustls_pemfile::private_key(&mut BufReader::new(key_bytes.as_slice()));
+    let key_result = PrivateKeyDer::from_pem_slice(&key_bytes);
     key_bytes.zeroize();
-    let key: PrivateKeyDer<'static> = key_result
-        .map_err(|_| ConfigError::InvalidTlsConfig {
-            reason: "tls_key_pem contains an undecodable private key block",
-        })?
-        .ok_or(ConfigError::InvalidTlsConfig {
-            reason: "tls_key_pem contains no supported private key (PKCS#8, PKCS#1, or SEC1)",
-        })?;
+    let key: PrivateKeyDer<'static> = key_result.map_err(|err| ConfigError::InvalidTlsConfig {
+        reason: match err {
+            PemError::NoItemsFound => {
+                "tls_key_pem contains no supported private key (PKCS#8, PKCS#1, or SEC1)"
+            }
+            _ => "tls_key_pem contains an undecodable private key block",
+        },
+    })?;
 
     let server_config = ServerConfig::builder_with_provider(Arc::new(ring_provider()))
         .with_safe_default_protocol_versions()

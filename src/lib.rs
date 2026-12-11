@@ -22,6 +22,7 @@ pub mod server;
 pub mod stun;
 pub mod table;
 pub mod throttle;
+pub mod tls;
 pub mod uri;
 pub mod usage;
 

@@ -54,7 +54,7 @@ for dirpath, dirnames, filenames in os.walk(root):
                         sys.exit(1)
 
 # 2. Verify zero copyleft (GPL/AGPL/SSPL/MPL) dependencies in resolved Cargo graph
-meta_raw = subprocess.check_output(["cargo", "metadata", "--offline", "--format-version", "1"])
+meta_raw = subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"])
 meta = json.loads(meta_raw)
 allowed_tokens = {
     "MIT",
@@ -85,7 +85,7 @@ PY
 
 run_check() {
     cargo fmt --all -- --check
-    cargo clippy --offline --all-targets --all-features -- -D warnings
+    cargo clippy --locked --all-targets --all-features -- -D warnings
     if command -v cargo-deny >/dev/null 2>&1; then
         cargo deny check licenses bans sources
     fi
@@ -100,11 +100,11 @@ run_check() {
 }
 
 run_test() {
-    cargo test --offline --lib --bins --tests
+    cargo test --locked --lib --bins --tests
 }
 
 run_e2e() {
-    cargo test --offline --test e2e_relay -- --nocapture
+    cargo test --locked --test e2e_relay -- --nocapture
 }
 
 case "${cmd}" in

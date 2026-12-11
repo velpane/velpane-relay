@@ -2,8 +2,11 @@
 
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(unix)]
+use std::net::Ipv4Addr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
@@ -11,6 +14,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::RelayAuthenticator;
@@ -18,9 +22,9 @@ use crate::clock::{Clock, SystemClock};
 use crate::config::RelayConfig;
 use crate::control::{InternalControlState, build_internal_router};
 use crate::error::{ProxyV2Error, RelayError};
-use crate::loopback::{RelayUdpSocket, VirtualUdpNetwork};
+use crate::loopback::RelayUdpSocket;
 #[cfg(unix)]
-use crate::loopback::{VirtualStreamConnector, VirtualStreamListener};
+use crate::loopback::{VirtualStreamConnector, VirtualStreamListener, VirtualUdpNetwork};
 use crate::metrics::{DropReason, RelayMetrics};
 use crate::protocol::{EngineReply, RelayProtocolEngine, bind_tuned_udp_std};
 use crate::proxy_v2::{ProxyV2Header, is_raw_tls_record_prefix, read_proxy_v2_from_stream};
@@ -29,6 +33,7 @@ use crate::stun::{
     STUN_MAGIC_COOKIE, is_valid_channel_number,
 };
 use crate::table::{ClientSink, ClientTransport, ClientTuple, ShardedAllocationTable};
+use crate::tls::{TLS_HANDSHAKE_TIMEOUT_SECS, build_tls_acceptor};
 use crate::usage::{
     HttpUsageReporter, NoopUsageReporter, UsageReporter, spawn_usage_reporter_loop,
 };
@@ -167,6 +172,11 @@ impl RunningRelay {
         let udp_socket = Arc::new(RelayUdpSocket::Os(UdpSocket::from_std(udp_std)?));
         let udp_local_addr = udp_socket.local_addr()?;
 
+        let tls_acceptor = match config.tls_config.as_ref() {
+            Some(tls_cfg) => Some(build_tls_acceptor(tls_cfg)?),
+            None => None,
+        };
+
         let tcp_listener = TcpListener::bind(config.tcp_bind).await?;
         let tcp_local_addr = tcp_listener.local_addr()?;
 
@@ -185,6 +195,7 @@ impl RunningRelay {
             tcp_listener,
             Arc::clone(&engine),
             tcp_security,
+            tls_acceptor,
             shutdown.clone(),
         ));
 
@@ -268,6 +279,10 @@ impl RunningRelay {
             accept_proxy_protocol_v2: config.accept_proxy_protocol_v2,
             trusted_proxy_ips: Arc::from(config.trusted_proxy_ips.into_boxed_slice()),
         };
+        let tls_acceptor = match config.tls_config.as_ref() {
+            Some(tls_cfg) => Some(build_tls_acceptor(tls_cfg)?),
+            None => None,
+        };
 
         let udp_virt = udp_net.bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3478))?;
         let udp_local_addr = udp_virt.local_addr();
@@ -300,19 +315,31 @@ impl RunningRelay {
                         let Some((unix_stream, client_addr)) = maybe_conn else {
                             break;
                         };
-                        let (reader, writer) = unix_stream.into_split();
                         let conn_engine = Arc::clone(&tcp_engine);
                         let conn_sec = tcp_security.clone();
                         let conn_cancel = tcp_cancel.clone();
+                        let conn_tls = tls_acceptor.clone();
                         tokio::spawn(async move {
-                            handle_stream_client_connection(
-                                reader,
-                                writer,
-                                client_addr,
-                                conn_engine,
-                                conn_sec,
-                                conn_cancel,
-                            ).await;
+                            if let Some(acceptor) = conn_tls {
+                                handle_tls_client_connection(
+                                    unix_stream,
+                                    acceptor,
+                                    client_addr,
+                                    conn_engine,
+                                    conn_sec,
+                                    conn_cancel,
+                                ).await;
+                            } else {
+                                let (reader, writer) = unix_stream.into_split();
+                                handle_stream_client_connection(
+                                    reader,
+                                    writer,
+                                    client_addr,
+                                    conn_engine,
+                                    conn_sec,
+                                    conn_cancel,
+                                ).await;
+                            }
                         });
                     }
                 }
@@ -455,6 +482,7 @@ fn spawn_tcp_listener_loop(
     tcp_listener: TcpListener,
     engine: Arc<RelayProtocolEngine>,
     tcp_security: TcpListenerSecurityOptions,
+    tls_acceptor: Option<TlsAcceptor>,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -467,24 +495,85 @@ fn spawn_tcp_listener_loop(
                         continue;
                     };
                     let _ = stream.set_nodelay(true);
-                    let (reader, writer) = stream.into_split();
                     let conn_engine = Arc::clone(&engine);
                     let conn_sec = tcp_security.clone();
                     let conn_cancel = cancel.clone();
+                    let conn_tls = tls_acceptor.clone();
                     tokio::spawn(async move {
-                        handle_stream_client_connection(
-                            reader,
-                            writer,
-                            client_addr,
-                            conn_engine,
-                            conn_sec,
-                            conn_cancel,
-                        ).await;
+                        match conn_tls {
+                            None => {
+                                let (reader, writer) = stream.into_split();
+                                handle_stream_client_connection(
+                                    reader,
+                                    writer,
+                                    client_addr,
+                                    conn_engine,
+                                    conn_sec,
+                                    conn_cancel,
+                                ).await;
+                            }
+                            Some(acceptor) => {
+                                handle_tls_client_connection(
+                                    stream,
+                                    acceptor,
+                                    client_addr,
+                                    conn_engine,
+                                    conn_sec,
+                                    conn_cancel,
+                                ).await;
+                            }
+                        }
                     });
                 }
             }
         }
     })
+}
+
+/// Serves one connection on a TLS-terminating TCP listener: reads the optional PROXY protocol v2
+/// preamble in the clear (it precedes the TLS handshake), completes the TLS handshake within
+/// [`TLS_HANDSHAKE_TIMEOUT_SECS`], then runs the regular stream-framed TURN loop inside TLS.
+async fn handle_tls_client_connection<S>(
+    mut stream: S,
+    acceptor: TlsAcceptor,
+    peer_addr: SocketAddr,
+    engine: Arc<RelayProtocolEngine>,
+    tcp_security: TcpListenerSecurityOptions,
+    server_cancel: CancellationToken,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(effective_client_addr) = resolve_effective_client_addr(
+        &mut stream,
+        peer_addr,
+        &engine,
+        &tcp_security,
+        &server_cancel,
+    )
+    .await
+    else {
+        let _ = stream.shutdown().await;
+        return;
+    };
+
+    let handshake = tokio::time::timeout(
+        Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_SECS),
+        acceptor.accept(stream),
+    );
+    let tls_stream = tokio::select! {
+        biased;
+        () = server_cancel.cancelled() => return,
+        res = handshake => match res {
+            Ok(Ok(tls_stream)) => tls_stream,
+            Ok(Err(_)) | Err(_) => {
+                engine.metrics.inc_dropped(DropReason::TlsHandshakeFailed);
+                return;
+            }
+        },
+    };
+
+    let (reader, writer) = tokio::io::split(tls_stream);
+    run_stream_frame_loop(reader, writer, effective_client_addr, engine, server_cancel).await;
 }
 
 enum TcpFrameReadError {
@@ -503,47 +592,82 @@ async fn handle_stream_client_connection<R, W>(
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let effective_client_addr = if tcp_security.accept_proxy_protocol_v2 {
-        let proxy_res = tokio::select! {
-            biased;
-            () = server_cancel.cancelled() => return,
-            r = read_proxy_v2_from_stream(&mut reader, peer_addr, &tcp_security.trusted_proxy_ips) => r,
-        };
-        match proxy_res {
-            Ok(None) => {
-                let _ = writer.shutdown().await;
-                return;
-            }
-            Ok(Some(ProxyV2Header::Local)) => peer_addr,
-            Ok(Some(ProxyV2Header::Proxy { client_addr, .. })) => client_addr,
-            Err(ProxyV2Error::UnexpectedTlsRecord) => {
-                engine
-                    .metrics
-                    .inc_dropped(DropReason::UnexpectedTlsRecordOnPlainTcp);
-                tracing::warn!(
-                    upstream = %peer_addr,
-                    "rejected raw TLS ClientHello on plain TCP listener expecting PROXY protocol v2"
-                );
-                let _ = writer.shutdown().await;
-                return;
-            }
-            Err(err) => {
-                engine
-                    .metrics
-                    .inc_dropped(DropReason::ProxyProtocolRejected);
-                tracing::warn!(
-                    upstream = %peer_addr,
-                    reason = %err,
-                    "rejected invalid or untrusted PROXY protocol v2 connection"
-                );
-                let _ = writer.shutdown().await;
-                return;
-            }
-        }
-    } else {
-        peer_addr
+    let Some(effective_client_addr) = resolve_effective_client_addr(
+        &mut reader,
+        peer_addr,
+        &engine,
+        &tcp_security,
+        &server_cancel,
+    )
+    .await
+    else {
+        let _ = writer.shutdown().await;
+        return;
     };
+    run_stream_frame_loop(reader, writer, effective_client_addr, engine, server_cancel).await;
+}
 
+/// Resolves the real client address for a new TCP connection, consuming the PROXY protocol v2
+/// preamble when the listener is configured to require one. Returns `None` when the connection
+/// must be closed (health check, untrusted upstream, malformed header, or shutdown).
+async fn resolve_effective_client_addr<R>(
+    reader: &mut R,
+    peer_addr: SocketAddr,
+    engine: &RelayProtocolEngine,
+    tcp_security: &TcpListenerSecurityOptions,
+    server_cancel: &CancellationToken,
+) -> Option<SocketAddr>
+where
+    R: AsyncRead + Unpin,
+{
+    if !tcp_security.accept_proxy_protocol_v2 {
+        return Some(peer_addr);
+    }
+    let proxy_res = tokio::select! {
+        biased;
+        () = server_cancel.cancelled() => return None,
+        r = read_proxy_v2_from_stream(reader, peer_addr, &tcp_security.trusted_proxy_ips) => r,
+    };
+    match proxy_res {
+        Ok(None) => None,
+        Ok(Some(ProxyV2Header::Local)) => Some(peer_addr),
+        Ok(Some(ProxyV2Header::Proxy { client_addr, .. })) => Some(client_addr),
+        Err(ProxyV2Error::UnexpectedTlsRecord) => {
+            engine
+                .metrics
+                .inc_dropped(DropReason::UnexpectedTlsRecordOnPlainTcp);
+            tracing::warn!(
+                upstream = %peer_addr,
+                "rejected raw TLS ClientHello on a listener expecting PROXY protocol v2 first"
+            );
+            None
+        }
+        Err(err) => {
+            engine
+                .metrics
+                .inc_dropped(DropReason::ProxyProtocolRejected);
+            tracing::warn!(
+                upstream = %peer_addr,
+                reason = %err,
+                "rejected invalid or untrusted PROXY protocol v2 connection"
+            );
+            None
+        }
+    }
+}
+
+/// Runs the RFC 8656 stream-framed STUN/TURN/`ChannelData` loop for one client over any
+/// reliable byte stream (plain TCP, TLS, or the in-process test harness).
+async fn run_stream_frame_loop<R, W>(
+    mut reader: R,
+    mut writer: W,
+    effective_client_addr: SocketAddr,
+    engine: Arc<RelayProtocolEngine>,
+    server_cancel: CancellationToken,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let tuple = ClientTuple {
         transport: ClientTransport::Tcp,
         client_addr: effective_client_addr,

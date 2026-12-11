@@ -3,16 +3,22 @@ name: CI
 on:
   push:
     branches: ["main"]
-    tags: ["v*"]
   pull_request:
     branches: ["main"]
+  workflow_call:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  # Keep in sync with rust-toolchain.toml and the Dockerfile builder image.
+  RUST_TOOLCHAIN: "1.97.1"
 
 jobs:
   rust-check:
@@ -20,14 +26,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Check licenses and advisories
         uses: EmbarkStudios/cargo-deny-action@v2
       - name: Run repository hygiene & secret check
@@ -42,13 +49,15 @@ jobs:
         os: [ubuntu-24.04, macos-15, windows-2025]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
       - name: Run unit and integration tests
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
 
   container-verify:
-    name: Distroless Container Build
+    name: Distroless Container Build & Smoke Test
     runs-on: ubuntu-24.04
     needs: [rust-check, rust-test]
     steps:
@@ -66,3 +75,5 @@ jobs:
           SIZE_BYTES=$(docker image inspect ghcr.io/velpane/relay:ci-verify --format='{{.Size}}')
           echo "Image size: ${SIZE_BYTES} bytes"
           test "${SIZE_BYTES}" -lt 26214400
+      - name: Smoke test the documented quick start
+        run: ./scripts/container-smoke.sh ghcr.io/velpane/relay:ci-verify

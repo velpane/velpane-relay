@@ -29,6 +29,7 @@ crc32fast = "1.4"
 hmac = "0.12"
 md-5 = "0.10"
 rand = "0.9"
+rustls-pemfile = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha1 = "0.10"
@@ -37,6 +38,7 @@ socket2 = { version = "0.5", features = ["all"] }
 subtle = "2.6"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = "0.7"
 toml = "0.8"
 tracing = "0.1"
@@ -45,6 +47,7 @@ zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
 proptest = "1.6"
+rcgen = "0.13"
 
 [lints.rust]
 unsafe_code = "forbid"

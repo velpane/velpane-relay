@@ -1,5 +1,8 @@
 //! Real loopback UDP and TCP 443 end-to-end relay integration tests.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// The fallback path of this suite drives the relay over Unix-domain socket pairs, which do not
+// exist on Windows. Windows coverage of the real listeners lives in `tests/os_socket_smoke.rs`.
+#![cfg(unix)]
 //!
 //! Verifies:
 //! 1. Full RFC 8656 TURN flow (`Binding` + `F6-12` RTT probe, `401` challenge, 12-hour `turn-rest`

@@ -43,6 +43,8 @@ pub enum DropReason {
     ProxyProtocolRejected,
     /// TURN `Allocate` request shed by the per-source-IP flood rate limiter.
     AllocateRateLimited,
+    /// TLS handshake on the TLS-terminating TCP listener failed or timed out.
+    TlsHandshakeFailed,
 }
 
 /// Lock-free metrics store shared across UDP/TCP workers and internal HTTP `/metrics`.
@@ -67,6 +69,7 @@ pub struct RelayMetrics {
     dropped_revoked: AtomicU64,
     dropped_auth_failed: AtomicU64,
     dropped_unexpected_tls: AtomicU64,
+    dropped_tls_handshake_failed: AtomicU64,
     dropped_proxy_v2_rejected: AtomicU64,
     dropped_allocate_rate_limited: AtomicU64,
 
@@ -104,6 +107,7 @@ impl RelayMetrics {
             dropped_revoked: AtomicU64::new(0),
             dropped_auth_failed: AtomicU64::new(0),
             dropped_unexpected_tls: AtomicU64::new(0),
+            dropped_tls_handshake_failed: AtomicU64::new(0),
             dropped_proxy_v2_rejected: AtomicU64::new(0),
             dropped_allocate_rate_limited: AtomicU64::new(0),
             revocations_total: AtomicU64::new(0),
@@ -143,6 +147,7 @@ impl RelayMetrics {
             DropReason::UnexpectedTlsRecordOnPlainTcp => &self.dropped_unexpected_tls,
             DropReason::ProxyProtocolRejected => &self.dropped_proxy_v2_rejected,
             DropReason::AllocateRateLimited => &self.dropped_allocate_rate_limited,
+            DropReason::TlsHandshakeFailed => &self.dropped_tls_handshake_failed,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -188,6 +193,9 @@ impl RelayMetrics {
             }
             DropReason::AllocateRateLimited => {
                 self.dropped_allocate_rate_limited.load(Ordering::Relaxed)
+            }
+            DropReason::TlsHandshakeFailed => {
+                self.dropped_tls_handshake_failed.load(Ordering::Relaxed)
             }
         }
     }
@@ -325,6 +333,7 @@ impl RelayMetrics {
             ),
             ("proxy_protocol_rejected", DropReason::ProxyProtocolRejected),
             ("allocate_rate_limited", DropReason::AllocateRateLimited),
+            ("tls_handshake_failed", DropReason::TlsHandshakeFailed),
         ] {
             let _ = writeln!(
                 out,

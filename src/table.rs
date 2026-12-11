@@ -18,7 +18,9 @@ use tokio_util::sync::CancellationToken;
 use crate::clock::Clock;
 use crate::loopback::RelayUdpSocket;
 use crate::metrics::{DropReason, RelayMetrics};
-use crate::throttle::{AtomicTokenBucket, DEFAULT_VIDEO_SOFT_THROTTLE_BPS, TrafficClass};
+use crate::throttle::{
+    AtomicTokenBucket, DEFAULT_VIDEO_SOFT_THROTTLE_BPS, TrafficClass, atomic_try_update,
+};
 
 /// Number of independent allocation shards (power of two for fast bitmask dispatch).
 pub const SHARD_COUNT: usize = 64;
@@ -714,12 +716,10 @@ impl ShardedAllocationTable {
 
         if closed > 0 {
             let closed_u64 = u64::try_from(closed).unwrap_or(0);
-            let prev = self
-                .active_count
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(closed_u64))
-                })
-                .unwrap_or(0);
+            let prev = atomic_try_update(&self.active_count, |cur| {
+                Some(cur.saturating_sub(closed_u64))
+            })
+            .unwrap_or(0);
             self.metrics
                 .set_active_allocations(prev.saturating_sub(closed_u64));
         }
@@ -766,12 +766,10 @@ impl ShardedAllocationTable {
         }
         if reaped > 0 {
             let reaped_u64 = u64::try_from(reaped).unwrap_or(0);
-            let prev = self
-                .active_count
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(reaped_u64))
-                })
-                .unwrap_or(0);
+            let prev = atomic_try_update(&self.active_count, |cur| {
+                Some(cur.saturating_sub(reaped_u64))
+            })
+            .unwrap_or(0);
             self.metrics
                 .set_active_allocations(prev.saturating_sub(reaped_u64));
         }
@@ -840,12 +838,8 @@ impl ShardedAllocationTable {
     }
 
     fn dec_active_count(&self) {
-        let prev = self
-            .active_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(1))
-            })
-            .unwrap_or(0);
+        let prev =
+            atomic_try_update(&self.active_count, |cur| Some(cur.saturating_sub(1))).unwrap_or(0);
         self.metrics.set_active_allocations(prev.saturating_sub(1));
     }
 

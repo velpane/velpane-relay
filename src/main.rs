@@ -50,7 +50,8 @@ struct CliArgs {
     #[arg(long, env = "VELPANE_ALLOW_PRIVATE_PEERS", default_value_t = false)]
     allow_private_peers: bool,
 
-    /// Advertise TLS 443 (`turns://`) in the pasteable startup URI.
+    /// Declare that an upstream L4 proxy terminates TLS for the TCP listener, so the pasteable
+    /// startup URI advertises `turns://`. Not needed when `--tls-cert-pem`/`--tls-key-pem` are set.
     #[arg(long, env = "VELPANE_AUTO_TLS", default_value_t = false)]
     auto_tls: bool,
 
@@ -114,11 +115,12 @@ struct CliArgs {
     #[arg(long, env = "VELPANE_TRUSTED_PROXY_IPS", value_delimiter = ',')]
     trusted_proxy_ips: Vec<IpAddr>,
 
-    /// Path to X.509 certificate chain PEM file validated at startup.
+    /// Path to the X.509 certificate chain PEM file; with `--tls-key-pem` the relay terminates
+    /// TLS on the TCP listener itself.
     #[arg(long, env = "VELPANE_TLS_CERT_PEM")]
     tls_cert_pem: Option<PathBuf>,
 
-    /// Path to `0600` TLS private key PEM file validated at startup.
+    /// Path to the `0600` TLS private key PEM file matching `--tls-cert-pem`.
     #[arg(long, env = "VELPANE_TLS_KEY_PEM")]
     tls_key_pem: Option<PathBuf>,
 
@@ -207,6 +209,16 @@ async fn main() -> anyhow::Result<()> {
             current_version = version,
             latest_version = %latest,
             "a newer velpane-relay release is available at ghcr.io/velpane/relay"
+        );
+    }
+
+    if config.tls_config.is_some() {
+        tracing::info!("TLS termination enabled on the TCP TURN listener (turns://)");
+    } else if config.auto_tls {
+        tracing::warn!(
+            "VELPANE_AUTO_TLS advertises turns:// but no certificate is configured: this process \
+             speaks plain TURN-over-TCP, so TLS must be terminated by an upstream L4 proxy. Set \
+             VELPANE_TLS_CERT_PEM and VELPANE_TLS_KEY_PEM to terminate TLS in the relay itself."
         );
     }
 

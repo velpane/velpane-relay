@@ -8,6 +8,10 @@
 //!    (`0x4000`) media packets through `VirtualRelayHarness` with zero `sleep()` calls.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// The socket-level tests below drive the in-memory virtual listener harness, which only exists on
+// Unix. On other platforms the parser, PEM-validation and property tests in this file still run,
+// and the helpers shared with the gated tests are simply unused.
+#![cfg_attr(not(unix), allow(unused_imports, dead_code))]
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -228,6 +232,28 @@ fn startup_tls_pem_validation_enforces_valid_blocks_and_unix_0600_key_permission
 // ============================================================================
 
 #[cfg(unix)]
+/// Asserts that the relay closed the connection without answering.
+///
+/// When the relay drops a socket that still has unread bytes queued, the kernel reports the close
+/// to the peer either as a clean EOF or as a connection reset, depending on timing. Both mean
+/// "closed without a reply", which is what these negative tests are about.
+async fn assert_peer_closed<S: AsyncReadExt + Unpin>(stream: &mut S, what: &str) {
+    let mut probe = [0u8; 32];
+    match stream.read(&mut probe).await {
+        Ok(n) => assert_eq!(n, 0, "{what}: expected close, got {n} reply bytes"),
+        Err(err) => assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ),
+            "{what}: unexpected error instead of close: {err}"
+        ),
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn proxy_v2_tcp4_tcp6_real_ip_extraction_spoofing_rejection_and_tls_client_hello_detection() {
     let trusted_public_lb = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
@@ -368,12 +394,7 @@ async fn proxy_v2_tcp4_tcp6_real_ip_extraction_spoofing_rejection_and_tls_client
         bind_req.push_fingerprint();
         let _ = stream.write_all(&bind_req.build()).await;
 
-        let mut probe = [0u8; 32];
-        let n = stream.read(&mut probe).await.unwrap();
-        assert_eq!(
-            n, 0,
-            "untrusted PROXY v2 connection must be closed immediately"
-        );
+        assert_peer_closed(&mut stream, "untrusted PROXY v2 connection").await;
     }
 
     // 5. Truncated & malformed PROXY v2 headers from trusted proxy are rejected cleanly
@@ -413,9 +434,7 @@ async fn proxy_v2_tcp4_tcp6_real_ip_extraction_spoofing_rejection_and_tls_client
         let mut s = harness.connect_tcp_443().await.unwrap();
         let _ = s.write_all(&bad_payload).await;
         let _ = s.shutdown().await;
-        let mut out = [0u8; 16];
-        let n = s.read(&mut out).await.unwrap();
-        assert_eq!(n, 0);
+        assert_peer_closed(&mut s, "malformed PROXY v2 preamble").await;
     }
 
     assert!(
@@ -439,8 +458,7 @@ async fn proxy_v2_tcp4_tcp6_real_ip_extraction_spoofing_rejection_and_tls_client
     {
         let mut s = harness.connect_tcp_443().await.unwrap();
         s.write_all(&tls_client_hello).await.unwrap();
-        let mut out = [0u8; 16];
-        assert_eq!(s.read(&mut out).await.unwrap(), 0);
+        assert_peer_closed(&mut s, "TLS record on a plain TCP listener").await;
     }
 
     // Case 6b: Valid PROXY v2 header followed by passthrough TLS ClientHello (LB forgot TLS termination!)
@@ -449,8 +467,7 @@ async fn proxy_v2_tcp4_tcp6_real_ip_extraction_spoofing_rejection_and_tls_client
         let hdr = build_proxy_v2_tcp_header(real_v4_client, lb_v4_dest, &[]).unwrap();
         s.write_all(&hdr).await.unwrap();
         s.write_all(&tls_client_hello).await.unwrap();
-        let mut out = [0u8; 16];
-        assert_eq!(s.read(&mut out).await.unwrap(), 0);
+        assert_peer_closed(&mut s, "TLS record on a plain TCP listener").await;
     }
 
     assert_eq!(
@@ -489,8 +506,7 @@ async fn proxy_v2_tcp4_tcp6_real_ip_extraction_spoofing_rejection_and_tls_client
     {
         let mut s = plain_harness.connect_tcp_443().await.unwrap();
         s.write_all(&tls_client_hello).await.unwrap();
-        let mut out = [0u8; 16];
-        assert_eq!(s.read(&mut out).await.unwrap(), 0);
+        assert_peer_closed(&mut s, "TLS record on a plain TCP listener").await;
     }
     assert_eq!(
         plain_harness

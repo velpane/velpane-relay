@@ -1,0 +1,151 @@
+name: Release
+
+# Pushing a vX.Y.Z tag publishes ghcr.io/velpane/relay:X.Y.Z, :X.Y and :latest for
+# linux/amd64 and linux/arm64, then creates the GitHub release from CHANGELOG.md.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/velpane/relay
+
+jobs:
+  preflight:
+    name: Tag, Version & Changelog Preflight
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      minor: ${{ steps.version.outputs.minor }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches Cargo.toml and CHANGELOG.md
+        id: version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG_NAME#v}"
+          cargo_version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f 2)"
+          if [ "${version}" != "${cargo_version}" ]; then
+            echo "Tag ${TAG_NAME} does not match Cargo.toml version ${cargo_version}" >&2
+            exit 1
+          fi
+          if ! grep -q "^## \[${version}\]" CHANGELOG.md; then
+            echo "CHANGELOG.md has no section for ${version}" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "minor=${version%.*}" >> "${GITHUB_OUTPUT}"
+
+  ci:
+    name: Checks & Tests
+    needs: preflight
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    name: Build ${{ matrix.platform }} Image
+    needs: [preflight, ci]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.preflight.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish Multi-Arch Manifest & GitHub Release
+    needs: [preflight, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create and push the multi-arch manifest
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          MINOR: ${{ needs.preflight.outputs.minor }}
+        run: |
+          set -euo pipefail
+          sources=""
+          for digest in *; do
+            sources="${sources} ${IMAGE}@sha256:${digest}"
+          done
+          # shellcheck disable=SC2086
+          docker buildx imagetools create \
+            -t "${IMAGE}:${VERSION}" -t "${IMAGE}:${MINOR}" -t "${IMAGE}:latest" \
+            ${sources}
+          docker buildx imagetools inspect "${IMAGE}:${VERSION}"
+      - name: Smoke test the published image
+        run: ./scripts/container-smoke.sh "${IMAGE}:${{ needs.preflight.outputs.version }}"
+      - name: Create the GitHub release from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ./scripts/changelog-section.sh "${VERSION}" > "${RUNNER_TEMP}/release-notes.md"
+          {
+            echo
+            echo "Container image: \`${IMAGE}:${VERSION}\` (linux/amd64, linux/arm64)"
+          } >> "${RUNNER_TEMP}/release-notes.md"
+          gh release create "${TAG_NAME}" --title "velpane-relay ${VERSION}" \
+            --notes-file "${RUNNER_TEMP}/release-notes.md" --verify-tag

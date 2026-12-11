@@ -29,23 +29,51 @@ Self-hosted personal deployments, air-gapped enterprise clusters, and multi-regi
 
 ## 30-Second Self-Hosted Quick Start
 
-Start a private zero-knowledge relay with a single container command:
+Start a private zero-knowledge relay with a single container command. The image runs as an unprivileged user, so the quick start keeps both listeners on the unprivileged TURN port `3478`:
 
 ```bash
 docker run -d --name velpane-relay --restart unless-stopped --network host \
   -e VELPANE_PUBLIC_DOMAIN=relay.example.com \
   -e VELPANE_RELAY_SECRET="replace-with-32-char-random-secret" \
-  -e VELPANE_AUTO_TLS=true \
+  -e VELPANE_TCP_BIND=0.0.0.0:3478 \
   ghcr.io/velpane/relay:latest
 ```
 
-On startup, `velpane-relay` prints a single pasteable connection string to standard output:
+Open `3478/udp`, `3478/tcp`, and the UDP ports used for relay allocations in your firewall. Allocations use the operating system's ephemeral port range unless you pin a range with `VELPANE_RELAY_PORT_MIN` and `VELPANE_RELAY_PORT_MAX`.
+
+On startup, `velpane-relay` prints a single pasteable connection string to standard output (`docker logs velpane-relay`):
 
 ```text
-velpane-relay://relay.example.com:443?secret=replace-with-32-char-random-secret
+velpane-relay://relay.example.com:3478?secret=replace-with-32-char-random-secret
 ```
 
-Paste this string into **Settings -> Network & Self-Hosted Relay** in your client and host. The client automatically splits out the TURN endpoint (`turns://relay.example.com:443` or `turn://relay.example.com:3478`) and secret, verifies round-trip latency, and enables zero-knowledge relay fallback.
+Paste this string into **Settings -> Network & Self-Hosted Relay** in your client and host. The client splits out the TURN endpoint and secret, verifies round-trip latency, and enables zero-knowledge relay fallback.
+
+### TLS on port 443 (`turns://`)
+
+Networks that only allow outbound HTTPS need the TCP fallback on port 443 wrapped in TLS. Relayed payloads are already end-to-end encrypted; TLS here only makes the connection look like ordinary HTTPS to firewalls. There are two supported ways to get it.
+
+**1. Let the relay terminate TLS.** Mount a certificate chain and private key for your domain. The key file must be a regular file with mode `0600`.
+
+```bash
+docker run -d --name velpane-relay --restart unless-stopped --network host \
+  --user 0:0 --cap-drop ALL --cap-add NET_BIND_SERVICE \
+  -v /etc/letsencrypt/live/relay.example.com/fullchain.pem:/tls/fullchain.pem:ro \
+  -v /etc/letsencrypt/live/relay.example.com/privkey.pem:/tls/privkey.pem:ro \
+  -e VELPANE_PUBLIC_DOMAIN=relay.example.com \
+  -e VELPANE_RELAY_SECRET="replace-with-32-char-random-secret" \
+  -e VELPANE_TLS_CERT_PEM=/tls/fullchain.pem \
+  -e VELPANE_TLS_KEY_PEM=/tls/privkey.pem \
+  ghcr.io/velpane/relay:latest
+```
+
+Binding port 443 on the host network needs the `NET_BIND_SERVICE` capability, which is why this variant runs as UID 0 with every other capability dropped. To stay on the default unprivileged user instead, set `VELPANE_TCP_BIND=0.0.0.0:8443` and `VELPANE_PUBLIC_PORT=443`, then redirect host port 443 to 8443 with your firewall. The relay reads the certificate at startup, so restart the container after each renewal. The relay does not obtain or renew certificates itself.
+
+The startup connection string then reads `velpane-relay://relay.example.com:443?secret=...`, and clients connect with `turns://relay.example.com:443`.
+
+**2. Terminate TLS in front of the relay.** Put an L4 load balancer or reverse proxy (for example HAProxy or a cloud network load balancer) on port 443, forward the decrypted TCP stream to the relay, and set `VELPANE_AUTO_TLS=true` so the connection string advertises TLS. To keep real client addresses, enable PROXY protocol v2 on the proxy and set `VELPANE_ACCEPT_PROXY_V2=true` plus `VELPANE_TRUSTED_PROXY_IPS`.
+
+`VELPANE_AUTO_TLS` only changes what the relay advertises. It does not make the relay speak TLS; without a certificate or an upstream terminator, leave it unset.
 
 ---
 
@@ -59,15 +87,20 @@ All settings can be supplied via CLI flags, environment variables, or an optiona
 | `VELPANE_TCP_BIND` | `0.0.0.0:443` | TCP fallback listener socket address for STUN/TURN |
 | `VELPANE_INTERNAL_BIND` | `127.0.0.1:9090` | Internal-only HTTP listener for `/healthz`, `/metrics`, and `/internal/v1/*` |
 | `VELPANE_PUBLIC_DOMAIN` | `127.0.0.1` | Public hostname or IP advertised in the startup connection string |
-| `VELPANE_PUBLIC_PORT` | `443` (if `AUTO_TLS`) else UDP port | Public port advertised in the startup connection string |
+| `VELPANE_PUBLIC_PORT` | `443` when TLS is in use, else the UDP port | Public port advertised in the startup connection string |
 | `VELPANE_RELAY_PUBLIC_IP` | Listener IP (`127.0.0.1` if unspecified) | Public IPv4/IPv6 address returned in `XOR-RELAYED-ADDRESS` |
+| `VELPANE_RELAY_PORT_MIN` / `VELPANE_RELAY_PORT_MAX` | OS ephemeral range | UDP port range used for relay allocations (set both) |
 | `VELPANE_ALLOW_PRIVATE_PEERS` | `false` | Allow RFC1918/ULA private peer IPs on enterprise LAN relays (loopback/IMDS/broadcast/multicast stay blocked) |
 | `VELPANE_RELAY_SECRET` | — | Static shared secret for self-hosted mode (`>= 16` bytes) |
 | `VELPANE_TURN_REST_SECRET` | — | HMAC-SHA256 shared secret for stateless 12-hour `turn-rest` credentials |
 | `VELPANE_CONTROL_TOKEN` | — | Bearer token protecting `POST /internal/v1/revoke` and `POST /internal/v1/quota` |
 | `VELPANE_REALM` | `velpane-relay` | STUN/TURN authentication realm |
 | `VELPANE_REGION` | `self-hosted` | Region tag reported in RTT probes, Prometheus metrics, and usage batches |
-| `VELPANE_AUTO_TLS` | `false` | Advertise `turns://` TLS port 443 in the generated connection string |
+| `VELPANE_TLS_CERT_PEM` | — | Certificate chain PEM file. Together with `VELPANE_TLS_KEY_PEM`, the relay terminates TLS on the TCP listener |
+| `VELPANE_TLS_KEY_PEM` | — | Private key PEM file (PKCS#8, PKCS#1, or SEC1; mode `0600`, not a symlink) matching the certificate |
+| `VELPANE_AUTO_TLS` | `false` | Declare that an upstream L4 proxy terminates TLS, so the connection string advertises `turns://`. Does not enable TLS in the relay |
+| `VELPANE_ACCEPT_PROXY_V2` | `false` | Accept PROXY protocol v2 preambles on the TCP listener from trusted upstream proxies |
+| `VELPANE_TRUSTED_PROXY_IPS` | — | Comma-separated upstream proxy IPs allowed to send PROXY protocol v2 preambles |
 | `VELPANE_USAGE_REPORT_URL` | — | Optional internal HTTP endpoint receiving 10-second usage delta batches |
 | `VELPANE_VIDEO_THROTTLE_BPS` | `2000000` | Soft-throttle bit rate (`2 Mbps`) applied to over-quota video channels |
 
@@ -83,7 +116,7 @@ Bound exclusively to `VELPANE_INTERNAL_BIND` (`127.0.0.1:9090` by default):
   - `velpane_relay_active_allocations` (gauge)
   - `velpane_relay_relayed_bytes_total{direction="ingress|egress"}` (counter)
   - `velpane_relay_relayed_packets_total` (counter)
-  - `velpane_relay_dropped_packets_total{reason="throttle|unpermitted|malformed|revoked|auth_failed"}` (counter)
+  - `velpane_relay_dropped_packets_total{reason="throttle|unpermitted|malformed|revoked|auth_failed|unexpected_tls_on_plain_tcp|proxy_protocol_rejected|allocate_rate_limited|tls_handshake_failed"}` (counter)
   - `velpane_relay_revocations_total` & `velpane_relay_revocation_duration_ms`
   - `velpane_relay_rtt_probes_total`
   - `velpane_relay_draining`
@@ -118,17 +151,17 @@ net.ipv4.udp_wmem_min = 16384
 
 ## Building & Testing from Source
 
-```bash
-./scripts/dev.sh check
-```
+The toolchain is pinned in `rust-toolchain.toml`; `rustup` installs it on first use.
 
 ```bash
-./scripts/dev.sh test
+./scripts/dev.sh check   # format, Clippy, hook syntax, hygiene and license audit
+./scripts/dev.sh test    # unit, property and integration tests
+./scripts/dev.sh e2e     # loopback end-to-end relay flow
 ```
 
-```bash
-./scripts/dev.sh e2e
-```
+## Releases
+
+Pushing a `vX.Y.Z` tag that matches the version in `Cargo.toml` runs `.github/workflows/release.yml`. It re-runs the checks and tests, builds the image for `linux/amd64` and `linux/arm64`, pushes `ghcr.io/velpane/relay:X.Y.Z`, `:X.Y`, and `:latest`, and publishes a GitHub release with the matching `CHANGELOG.md` section.
 
 ## License
 

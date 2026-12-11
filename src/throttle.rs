@@ -6,6 +6,27 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Applies `update` to `cell` with a compare-and-swap retry loop and returns the previous value
+/// (`Ok`) when the closure produced a new value, or the observed value (`Err`) when it declined.
+///
+/// Equivalent to the standard library's atomic update helper, written out so the crate builds
+/// warning-free on every supported toolchain regardless of how that helper is named.
+pub(crate) fn atomic_try_update(
+    cell: &AtomicU64,
+    mut update: impl FnMut(u64) -> Option<u64>,
+) -> Result<u64, u64> {
+    let mut current = cell.load(Ordering::Acquire);
+    loop {
+        let Some(next) = update(current) else {
+            return Err(current);
+        };
+        match cell.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(previous) => return Ok(previous),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 /// Default soft-throttle bit rate for over-quota video streams (`2 Mbps` = `2,000,000 bits/s`).
 pub const DEFAULT_VIDEO_SOFT_THROTTLE_BPS: u64 = 2_000_000;
 
@@ -113,49 +134,48 @@ impl AtomicTokenBucket {
 
         let now_tick = (now_monotonic_us >> 4) & TICK_MASK;
 
-        self.packed_state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                let (new_tick, new_avail) = if current == UNINITIALIZED_PACKED {
+        atomic_try_update(&self.packed_state, |current| {
+            let (new_tick, new_avail) = if current == UNINITIALIZED_PACKED {
+                (now_tick, burst)
+            } else {
+                let last_tick = (current >> TOKENS_BITS) & TICK_MASK;
+                let avail = (current & TOKENS_MASK).min(burst);
+                let elapsed_ticks = now_tick.wrapping_sub(last_tick) & TICK_MASK;
+
+                if elapsed_ticks >= TICKS_PER_SEC.saturating_mul(16) || avail >= burst {
                     (now_tick, burst)
                 } else {
-                    let last_tick = (current >> TOKENS_BITS) & TICK_MASK;
-                    let avail = (current & TOKENS_MASK).min(burst);
-                    let elapsed_ticks = now_tick.wrapping_sub(last_tick) & TICK_MASK;
-
-                    if elapsed_ticks >= TICKS_PER_SEC.saturating_mul(16) || avail >= burst {
-                        (now_tick, burst)
+                    let added_u128 = (u128::from(elapsed_ticks)
+                        .saturating_mul(u128::from(rate_bytes_per_sec)))
+                        / u128::from(TICKS_PER_SEC);
+                    if added_u128 == 0 {
+                        (last_tick, avail)
                     } else {
-                        let added_u128 = (u128::from(elapsed_ticks)
-                            .saturating_mul(u128::from(rate_bytes_per_sec)))
-                            / u128::from(TICKS_PER_SEC);
-                        if added_u128 == 0 {
-                            (last_tick, avail)
+                        let added = u64::try_from(added_u128).unwrap_or(burst);
+                        let capped = avail.saturating_add(added).min(burst);
+                        if capped >= burst {
+                            (now_tick, burst)
                         } else {
-                            let added = u64::try_from(added_u128).unwrap_or(burst);
-                            let capped = avail.saturating_add(added).min(burst);
-                            if capped >= burst {
-                                (now_tick, burst)
-                            } else {
-                                let used_ticks_u128 = (u128::from(added)
-                                    .saturating_mul(u128::from(TICKS_PER_SEC)))
-                                    / u128::from(rate_bytes_per_sec);
-                                let used_ticks =
-                                    u64::try_from(used_ticks_u128).unwrap_or(elapsed_ticks);
-                                let advanced_tick = last_tick.wrapping_add(used_ticks) & TICK_MASK;
-                                (advanced_tick, capped)
-                            }
+                            let used_ticks_u128 = (u128::from(added)
+                                .saturating_mul(u128::from(TICKS_PER_SEC)))
+                                / u128::from(rate_bytes_per_sec);
+                            let used_ticks =
+                                u64::try_from(used_ticks_u128).unwrap_or(elapsed_ticks);
+                            let advanced_tick = last_tick.wrapping_add(used_ticks) & TICK_MASK;
+                            (advanced_tick, capped)
                         }
                     }
-                };
-
-                if new_avail >= needed {
-                    let remaining = new_avail - needed;
-                    Some((new_tick << TOKENS_BITS) | (remaining & TOKENS_MASK))
-                } else {
-                    None
                 }
-            })
-            .is_ok()
+            };
+
+            if new_avail >= needed {
+                let remaining = new_avail - needed;
+                Some((new_tick << TOKENS_BITS) | (remaining & TOKENS_MASK))
+            } else {
+                None
+            }
+        })
+        .is_ok()
     }
 }
 

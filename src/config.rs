@@ -314,7 +314,14 @@ impl RawRelayConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "127.0.0.1".to_owned());
 
-        let default_adv_port = if self.auto_tls {
+        // The pasteable connection string says `turns` only when TLS really is in front of the
+        // TCP listener: either this process terminates it (certificate and key configured) or
+        // the operator declares an upstream L4 TLS terminator with `auto_tls`. A bare port 443
+        // without TLS is advertised as plain TURN-over-TCP so clients do not attempt a handshake
+        // the relay would reject.
+        let tls_in_front =
+            self.auto_tls || (self.tls_cert_pem.is_some() && self.tls_key_pem.is_some());
+        let default_adv_port = if tls_in_front {
             if tcp_bind.port() == 0 {
                 443
             } else {
@@ -331,7 +338,7 @@ impl RawRelayConfig {
             Some(RelayConnectionUri::new(
                 &public_domain,
                 public_port,
-                self.auto_tls || public_port == 443,
+                tls_in_front,
                 secret,
             )?)
         } else {

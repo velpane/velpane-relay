@@ -1,3 +1,5 @@
+# Plain TURN on the unprivileged port 3478 (UDP + TCP), running as the image's non-root user.
+# For TLS on port 443 see "TLS on port 443" in README.md.
 services:
   velpane-relay:
     build:
@@ -10,15 +12,22 @@ services:
     environment:
       VELPANE_PUBLIC_DOMAIN: ${VELPANE_PUBLIC_DOMAIN:-relay.example.com}
       VELPANE_RELAY_SECRET: ${VELPANE_RELAY_SECRET:?set VELPANE_RELAY_SECRET to a >=16 byte random token}
-      VELPANE_AUTO_TLS: ${VELPANE_AUTO_TLS:-true}
       VELPANE_UDP_BIND: ${VELPANE_UDP_BIND:-0.0.0.0:3478}
-      VELPANE_TCP_BIND: ${VELPANE_TCP_BIND:-0.0.0.0:443}
+      VELPANE_TCP_BIND: ${VELPANE_TCP_BIND:-0.0.0.0:3478}
       VELPANE_INTERNAL_BIND: ${VELPANE_INTERNAL_BIND:-127.0.0.1:9090}
       VELPANE_REGION: ${VELPANE_REGION:-self-hosted}
+      VELPANE_AUTO_TLS: ${VELPANE_AUTO_TLS:-false}
+      # Uncomment together with the volumes and user/cap_add lines below to terminate TLS on 443.
+      # VELPANE_TLS_CERT_PEM: /tls/fullchain.pem
+      # VELPANE_TLS_KEY_PEM: /tls/privkey.pem
+    # volumes:
+    #   - /etc/letsencrypt/live/relay.example.com/fullchain.pem:/tls/fullchain.pem:ro
+    #   - /etc/letsencrypt/live/relay.example.com/privkey.pem:/tls/privkey.pem:ro
+    # user: "0:0"
+    # cap_add:
+    #   - NET_BIND_SERVICE
     read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    cap_add:
-      - NET_BIND_SERVICE

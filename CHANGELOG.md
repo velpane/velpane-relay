@@ -5,6 +5,28 @@ All notable changes to `velpane-relay` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- TLS termination on the TCP listener. With `VELPANE_TLS_CERT_PEM` and `VELPANE_TLS_KEY_PEM` set, the relay completes a TLS 1.2/1.3 handshake and serves stream-framed TURN inside it (`turns://`). A trusted PROXY protocol v2 preamble is read before the handshake. Failed handshakes are counted as `velpane_relay_dropped_packets_total{reason="tls_handshake_failed"}`.
+- Release workflow that publishes `ghcr.io/velpane/relay` for `linux/amd64` and `linux/arm64` and a GitHub release when a `vX.Y.Z` tag is pushed.
+- Container smoke test (`scripts/container-smoke.sh`) that starts the image the way the README quick start does; it runs in CI and after each release.
+- `rust-toolchain.toml` pinning the toolchain used by CI and local builds.
+
+### Changed
+
+- The startup connection string advertises TLS only when the relay terminates TLS itself or `VELPANE_AUTO_TLS` declares an upstream terminator. A plaintext listener on port 443 is no longer advertised as `turns://`.
+- `VELPANE_AUTO_TLS` is documented as what it is: a declaration that an upstream proxy terminates TLS. It never made the relay speak TLS.
+- The container image is now a statically linked binary on `distroless/static`, which brings it under the 25 MB budget.
+- The README quick start and `docker-compose.yml` use the unprivileged port `3478` for TCP. The previous defaults asked a non-root container to bind port 443 on the host network, which fails with `Permission denied`.
+- `scripts/dev.sh` resolves dependencies with `--locked` instead of `--offline`, so it works on a fresh checkout.
+
+### Fixed
+
+- Build failure on current stable toolchains caused by the deprecated `AtomicU64::fetch_update`, and unused-import errors on Windows.
+- Flaky negative tests that treated a connection reset as a failure when the relay closed a socket with unread bytes.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added

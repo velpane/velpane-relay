@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Release workflow that publishes `ghcr.io/velpane/relay` for `linux/amd64` and `linux/arm64` and a GitHub release when a `vX.Y.Z` tag is pushed.
 - Container smoke test (`scripts/container-smoke.sh`) that starts the image the way the README quick start does; it runs in CI and after each release.
 - `rust-toolchain.toml` pinning the toolchain used by CI and local builds.
+- One-command node installer (`deploy/install.sh`, documented in `deploy/README.md`). It installs Docker when missing, caps container logs, starts the relay together with a TLS edge that obtains its own certificate and passes client addresses on with PROXY protocol v2, and can join a control plane with a single token. It also runs behind an existing SNI gateway.
 
 ### Changed
 

@@ -213,6 +213,7 @@ impl UsageReporter for HttpUsageReporter {
                      Host: {}\r\n\
                      Content-Type: application/json\r\n\
                      Content-Length: {}\r\n\
+                     Accept-Encoding: identity\r\n\
                      Connection: close\r\n\
                      {auth_line}\r\n",
                     self.path,
@@ -235,15 +236,16 @@ impl UsageReporter for HttpUsageReporter {
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "usage report timed out"))??;
 
-            let resp_str = std::str::from_utf8(&raw_resp).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "non-utf8 HTTP response")
-            })?;
-            let Some((headers, json_body)) = resp_str.split_once("\r\n\r\n") else {
+            let Some(split_at) = find_subslice(&raw_resp, b"\r\n\r\n") else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "malformed HTTP response",
                 ));
             };
+            let headers = std::str::from_utf8(&raw_resp[..split_at]).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "non-utf8 HTTP response head")
+            })?;
+            let raw_body = &raw_resp[split_at + 4..];
             let status_ok = headers.lines().next().is_some_and(|line| {
                 line.contains(" 200 ") || line.contains(" 202 ") || line.contains(" 204 ")
             });
@@ -251,13 +253,94 @@ impl UsageReporter for HttpUsageReporter {
                 return Err(io::Error::other("usage collector returned non-2xx status"));
             }
 
-            let trimmed = json_body.trim();
+            // The collector has accepted the batch at this point. A body we cannot read must not
+            // fail the report (the deltas would be requeued and counted twice), but it must not
+            // pass silently either: it carries the quota and revocation directives.
+            let body = match decode_response_body(headers, raw_body) {
+                Ok(body) => body,
+                Err(reason) => {
+                    tracing::warn!(
+                        reason,
+                        "usage collector response body could not be decoded; directives ignored"
+                    );
+                    return Ok(UsageSyncDirective::default());
+                }
+            };
+            let trimmed = body.trim_ascii();
             if trimmed.is_empty() {
                 return Ok(UsageSyncDirective::default());
             }
-            let directive: UsageSyncDirective = serde_json::from_str(trimmed).unwrap_or_default();
-            Ok(directive)
+            match serde_json::from_slice::<UsageSyncDirective>(trimmed) {
+                Ok(directive) => Ok(directive),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "usage collector response is not a directive document; directives ignored"
+                    );
+                    Ok(UsageSyncDirective::default())
+                }
+            }
         })
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Returns the entity body of an HTTP/1.1 response, undoing `Transfer-Encoding: chunked`.
+///
+/// A proxy between the relay and the collector may re-frame the response as chunked even though
+/// the collector itself sends a `Content-Length`. Compressed bodies are rejected: the request
+/// asks for `identity`.
+fn decode_response_body(headers: &str, body: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut chunked = false;
+    for line in headers.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            if value.eq_ignore_ascii_case("chunked") {
+                chunked = true;
+            } else if !value.eq_ignore_ascii_case("identity") {
+                return Err("unsupported transfer encoding");
+            }
+        } else if name.eq_ignore_ascii_case("content-encoding")
+            && !value.eq_ignore_ascii_case("identity")
+        {
+            return Err("unsupported content encoding");
+        }
+    }
+    if !chunked {
+        return Ok(body.to_vec());
+    }
+
+    let mut decoded = Vec::with_capacity(body.len());
+    let mut rest = body;
+    loop {
+        let Some(line_end) = find_subslice(rest, b"\r\n") else {
+            return Err("truncated chunk size line");
+        };
+        let size_line =
+            std::str::from_utf8(&rest[..line_end]).map_err(|_| "non-utf8 chunk size line")?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16).map_err(|_| "invalid chunk size")?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Ok(decoded);
+        }
+        if rest.len() < size {
+            return Err("truncated chunk");
+        }
+        decoded.extend_from_slice(&rest[..size]);
+        rest = &rest[size..];
+        rest = rest
+            .strip_prefix(b"\r\n")
+            .ok_or("missing chunk terminator")?;
     }
 }
 

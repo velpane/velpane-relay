@@ -28,6 +28,8 @@ allowed_doc_hosts = {
     "keepachangelog.com",
     "semver.org",
     "img.shields.io",
+    "raw.githubusercontent.com",
+    "get.docker.com",
     "127.0.0.1",
     "localhost",
     "169.254.169.254",
@@ -89,13 +91,14 @@ run_check() {
     if command -v cargo-deny >/dev/null 2>&1; then
         cargo deny check licenses bans sources
     fi
-    bash -n hooks/shell/velpane-hook.bash hooks/agents/velpane-claude-hook.sh hooks/agents/velpane-acp-attach.sh
+    bash -n hooks/shell/velpane-hook.bash hooks/agents/velpane-claude-hook.sh hooks/agents/velpane-acp-attach.sh deploy/install.sh
     if command -v zsh >/dev/null 2>&1; then
         zsh -n hooks/shell/velpane-hook.zsh
     fi
     if command -v shellcheck >/dev/null 2>&1; then
-        shellcheck hooks/shell/velpane-hook.bash hooks/agents/velpane-claude-hook.sh hooks/agents/velpane-acp-attach.sh
+        shellcheck hooks/shell/velpane-hook.bash hooks/agents/velpane-claude-hook.sh hooks/agents/velpane-acp-attach.sh deploy/install.sh
     fi
+    ./scripts/installer-render-test.sh
     run_hygiene_and_license_audit
 }
 

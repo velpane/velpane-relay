@@ -49,6 +49,10 @@ velpane-relay://relay.example.com:3478?secret=replace-with-32-char-random-secret
 
 Paste this string into **Settings -> Network & Self-Hosted Relay** in your client and host. The client splits out the TURN endpoint and secret, verifies round-trip latency, and enables zero-knowledge relay fallback.
 
+### One-command node install
+
+For a server that should run the relay with TLS on port 443, automatic certificates and capped container logs, use the installer instead of the manual steps below: see [`deploy/README.md`](./deploy/README.md).
+
 ### TLS on port 443 (`turns://`)
 
 Networks that only allow outbound HTTPS need the TCP fallback on port 443 wrapped in TLS. Relayed payloads are already end-to-end encrypted; TLS here only makes the connection look like ordinary HTTPS to firewalls. There are two supported ways to get it.

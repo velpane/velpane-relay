@@ -30,6 +30,8 @@ HTTP proxy or CDN: TURN needs direct UDP and TCP).
 
 Re-running the installer with the same options is safe. It rewrites the generated files and
 restarts only what changed; the certificate store and anything in `edge/dynamic/sites/` are kept.
+A node that joined a control plane stays joined when the token is left out on a re-run; pass a new
+token only to move it to another control plane or after the secrets were rotated.
 
 ## Standalone or joined
 

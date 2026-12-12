@@ -203,7 +203,23 @@ TURN_REST_SECRET=""
 CONTROL_TOKEN=""
 STATIC_SECRET=""
 
-if [ -z "${JOIN_TOKEN}" ] && [ "${RENDER_ONLY}" = "false" ] && [ -t 0 ]; then
+# A node that already joined a control plane keeps that link on a re-run without a token.
+KEEP_JOIN="false"
+if [ -z "${JOIN_TOKEN}" ] && [ -f "${INSTALL_DIR}/relay.env" ] &&
+    [ -f "${INSTALL_DIR}/edge/dynamic/uplink.yml" ]; then
+    CONTROL_PLANE_URL="$(sed -n 's/^ *- url: "\(https:[^"]*\)"$/\1/p' "${INSTALL_DIR}/edge/dynamic/uplink.yml" | head -n 1)"
+    TURN_REST_SECRET="$(sed -n 's/^VELPANE_TURN_REST_SECRET=//p' "${INSTALL_DIR}/relay.env" | head -n 1)"
+    CONTROL_TOKEN="$(sed -n 's/^VELPANE_CONTROL_TOKEN=//p' "${INSTALL_DIR}/relay.env" | head -n 1)"
+    if [ -n "${CONTROL_PLANE_URL}" ] && [ -n "${TURN_REST_SECRET}" ] && [ -n "${CONTROL_TOKEN}" ]; then
+        KEEP_JOIN="true"
+    else
+        CONTROL_PLANE_URL=""
+        TURN_REST_SECRET=""
+        CONTROL_TOKEN=""
+    fi
+fi
+
+if [ -z "${JOIN_TOKEN}" ] && [ "${KEEP_JOIN}" = "false" ] && [ "${RENDER_ONLY}" = "false" ] && [ -t 0 ]; then
     printf 'Join token (leave empty for a standalone self-hosted relay): ' >&2
     IFS= read -r -s JOIN_TOKEN || true
     printf '\n' >&2
@@ -235,6 +251,9 @@ if [ -n "${JOIN_TOKEN}" ]; then
 ${decoded}
 EOF
     unset decoded
+fi
+
+if [ -n "${JOIN_TOKEN}" ] || [ "${KEEP_JOIN}" = "true" ]; then
     case "${CONTROL_PLANE_URL}" in
         https://*) ;;
         *) die "the join token does not carry an https control-plane address" ;;
@@ -248,6 +267,9 @@ EOF
         *[!A-Za-z0-9._~+/=-]*) die "the join token carries secrets with unsupported characters" ;;
     esac
     MODE="joined"
+    if [ "${KEEP_JOIN}" = "true" ]; then
+        log "No join token given: keeping this node's existing link to ${CONTROL_PLANE_URL}"
+    fi
 else
     MODE="standalone"
 fi

@@ -44,6 +44,15 @@ if grep -q 'VELPANE_RELAY_SECRET' "${work}/joined/relay.env"; then
     fail "a joined node must not carry a static secret"
 fi
 
+# A re-run without a token keeps the node joined to the same control plane with the same secrets.
+before="$(sha256sum "${work}/joined/relay.env" | cut -d ' ' -f 1)"
+bash "${root}/deploy/install.sh" --render-only --dir "${work}/joined" \
+    --domain relay-test.example.com --region test-1 --public-ip 203.0.113.10 >/dev/null
+after="$(sha256sum "${work}/joined/relay.env" | cut -d ' ' -f 1)"
+[ "${before}" = "${after}" ] || fail "a re-run without a token changed relay.env of a joined node"
+grep -q 'url: "https://api.example.com"' "${work}/joined/edge/dynamic/uplink.yml" ||
+    fail "a re-run without a token dropped the uplink of a joined node"
+
 # Standalone mode behind an SNI gateway; the generated secret must survive a re-run.
 render_standalone() {
     bash "${root}/deploy/install.sh" --render-only --dir "${work}/standalone" \

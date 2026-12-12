@@ -162,8 +162,9 @@ esac
 for port_value in "${HTTPS_PORT}" "${PUBLIC_HTTPS_PORT}" "${HTTP_PORT}" "${PORT_MIN}" "${PORT_MAX}"; do
     is_port "${port_value}" || die "invalid port number: ${port_value}"
 done
-[ "${PORT_MIN}" -ge 1024 ] && [ "${PORT_MIN}" -le "${PORT_MAX}" ] ||
+if [ "${PORT_MIN}" -lt 1024 ] || [ "${PORT_MIN}" -gt "${PORT_MAX}" ]; then
     die "--port-min must be >= 1024 and <= --port-max"
+fi
 case "${LOG_MAX_SIZE}" in
     *[!0-9kmg]* | '') die "--log-max-size must look like 10m" ;;
 esac

@@ -93,6 +93,18 @@ server {
 }
 ```
 
+The edge requests the certificate when it starts, and the request only succeeds once the gateway
+forwards the relay domain. Add the gateway rule before running the installer, or restart the edge
+afterwards:
+
+```bash
+docker compose -f /opt/velpane-relay/docker-compose.yml restart edge
+```
+
+In this mode the edge port is also reachable directly on the host's public address. It serves the
+same certificate there and does not accept a PROXY header from outside the trusted range; close
+the port in the host firewall if you want the gateway to be the only way in.
+
 ## Options
 
 Run `install.sh --help` for the full list. The ones you are most likely to need:

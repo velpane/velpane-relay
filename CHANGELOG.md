@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Build failure on current stable toolchains caused by the deprecated `AtomicU64::fetch_update`, and unused-import errors on Windows.
 - Flaky negative tests that treated a connection reset as a failure when the relay closed a socket with unread bytes.
+- Usage reports sent through a proxy lost the quota and revocation directives in the response. The reporter now asks for an uncompressed body, reads `Transfer-Encoding: chunked` responses, and logs a warning when a response body cannot be read instead of treating it as empty.
 
 ## [0.1.0] - 2026-12-09
 

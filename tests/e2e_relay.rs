@@ -41,7 +41,7 @@ use velpane_relay::stun::{
     MSG_SEND_INDICATION, STUN_HEADER_LEN, StunMessageBuilder, TRANSPORT_PROTOCOL_UDP, WireFrame,
     decode_wire_frame, encode_channel_data_into,
 };
-use velpane_relay::usage::flush_usage_once;
+use velpane_relay::usage::{UsageReporter, flush_usage_once};
 use velpane_relay::{
     DropReason, HttpUsageReporter, NoopUsageReporter, RawRelayConfig, RelayConnectionUri,
     RelayUdpSocket, RttProbeRequest, RunningRelay, SecretToken, StunIntegrityKeys, SystemClock,
@@ -1130,4 +1130,85 @@ async fn e2e_turn_ssrf_broadcast_loopback_imds_and_family_mismatch_rejected() {
     .unwrap();
 
     harness.relay.shutdown().await;
+}
+
+/// Serves one canned HTTP response to the next connection and returns the request it received.
+async fn serve_one_canned_response(listener: TcpListener, response: &'static [u8]) -> Vec<u8> {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut request = Vec::new();
+    let mut buf = [0u8; 2048];
+    loop {
+        let n = stream.read(&mut buf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        request.extend_from_slice(&buf[..n]);
+        let Some(head_end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
+        let body_len: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .map(|value| value.trim().parse().unwrap())
+            .unwrap_or(0);
+        if request.len() >= head_end + 4 + body_len {
+            break;
+        }
+    }
+    stream.write_all(response).await.unwrap();
+    stream.shutdown().await.unwrap();
+    request
+}
+
+#[tokio::test]
+async fn http_usage_reporter_reads_directives_from_a_chunked_response() {
+    if !ipv4_loopback_sendto_permitted().await {
+        return;
+    }
+    let batch = UsageBatchReport {
+        region: "test".to_owned(),
+        reported_at_unix: 1,
+        window_secs: 10,
+        entries: Vec::new(),
+    };
+
+    // A proxy in front of the collector re-framed the body as chunked, in two chunks.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_one_canned_response(
+        listener,
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\
+          Transfer-Encoding: chunked\r\n\r\n\
+          21\r\n{\"over_quota_entities\":[\"ent_a\"],\r\n\
+          2f;ext=1\r\n\"cleared_quota_entities\":[],\"revoked_entities\":\r\n\
+          a\r\n[\"ent_b\"]}\r\n\
+          0\r\n\r\n",
+    ));
+    let reporter = HttpUsageReporter::from_http_url(
+        &format!("http://{addr}/internal/v1/usage-batch"),
+        Some(SecretToken::from_str_checked(TEST_CONTROL_TOKEN, true).unwrap()),
+    )
+    .unwrap();
+    let directive = reporter.report_batch(&batch).await.unwrap();
+    assert_eq!(directive.over_quota_entities, vec!["ent_a".to_owned()]);
+    assert!(directive.cleared_quota_entities.is_empty());
+    assert_eq!(directive.revoked_entities, vec!["ent_b".to_owned()]);
+    let request = String::from_utf8(server.await.unwrap()).unwrap();
+    assert!(request.contains("\r\nAccept-Encoding: identity\r\n"));
+
+    // A body that cannot be decoded is reported as accepted with no directives, not as a failure
+    // (the collector already counted the batch).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_one_canned_response(
+        listener,
+        b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n\x1f\x8b\x08",
+    ));
+    let reporter =
+        HttpUsageReporter::from_http_url(&format!("http://{addr}/internal/v1/usage-batch"), None)
+            .unwrap();
+    let directive = reporter.report_batch(&batch).await.unwrap();
+    assert_eq!(directive, UsageSyncDirective::default());
+    server.await.unwrap();
 }

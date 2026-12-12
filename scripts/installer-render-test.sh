@@ -38,6 +38,7 @@ grep -q '^VELPANE_TURN_REST_SECRET=0123456789abcdef0123456789abcdef$' "${work}/j
 grep -q '^VELPANE_USAGE_REPORT_URL=http://127.0.0.1:9191/internal/v1/usage-batch$' "${work}/joined/relay.env" ||
     fail "usage report address missing"
 grep -q 'url: "https://api.example.com"' "${work}/joined/edge/dynamic/uplink.yml" || fail "uplink target missing"
+grep -q 'Accept-Encoding: identity' "${work}/joined/edge/dynamic/uplink.yml" || fail "uplink must ask for an uncompressed body"
 grep -q 'address: ":80"' "${work}/joined/edge/traefik.yml" || fail "HTTP entry point missing"
 if grep -q 'VELPANE_RELAY_SECRET' "${work}/joined/relay.env"; then
     fail "a joined node must not carry a static secret"

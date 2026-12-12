@@ -588,7 +588,16 @@ http:
       entryPoints:
         - uplink
       rule: "Path(\`/internal/v1/usage-batch\`)"
+      middlewares:
+        - velpane-uplink-plain-body
       service: velpane-control-plane
+  middlewares:
+    # Ask the control plane for an uncompressed body. Otherwise the edge negotiates gzip with the
+    # upstream, decompresses it and has to answer with chunked framing.
+    velpane-uplink-plain-body:
+      headers:
+        customRequestHeaders:
+          Accept-Encoding: identity
   services:
     velpane-control-plane:
       loadBalancer:
@@ -667,9 +676,13 @@ print_summary() {
     fi
     if [ -n "${SNI_PROXY_CIDR}" ]; then
         printf 'This node sits behind an SNI gateway. Route TLS for %s to port %s on this host\n' "${DOMAIN}" "${HTTPS_PORT}"
-        printf 'with the PROXY protocol enabled; see deploy/README.md for an nginx stream example.\n\n'
+        printf 'with the PROXY protocol enabled; see deploy/README.md for an nginx stream example.\n'
+        printf 'The certificate is requested when the edge starts. If the gateway rule was added after\n'
+        printf 'this script ran, request it again with:\n\n'
+        printf '  docker compose -f %s/docker-compose.yml restart edge\n\n' "${INSTALL_DIR}"
+    else
+        printf 'The certificate for %s is requested automatically once the DNS record points here.\n' "${DOMAIN}"
     fi
-    printf 'The certificate for %s is requested automatically once the DNS record points here.\n' "${DOMAIN}"
 }
 
 # ---------------------------------------------------------------------------------------------

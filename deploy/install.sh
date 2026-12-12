@@ -382,45 +382,50 @@ PY
 }
 
 # Larger socket buffers for high bit rate UDP forwarding; never lowers an existing value.
+# The file name sorts after other "99-" files so that a later file cannot undo it at boot.
 configure_sysctl() {
-    local file="/etc/sysctl.d/99-velpane-relay.conf"
-    local want_max="33554432"
-    local want_default="4194304"
+    local file="/etc/sysctl.d/99-zz-velpane-relay.conf"
+    local legacy="/etc/sysctl.d/99-velpane-relay.conf"
     local lines=""
-    local key current
-    for key in net.core.rmem_max net.core.wmem_max; do
+    local spec key want current
+    for spec in \
+        "net.core.rmem_max 33554432" \
+        "net.core.wmem_max 33554432" \
+        "net.core.rmem_default 4194304" \
+        "net.core.wmem_default 4194304" \
+        "net.core.netdev_max_backlog 16384"; do
+        key="${spec% *}"
+        want="${spec#* }"
         current="$(sysctl -n "${key}" 2>/dev/null || echo 0)"
-        if [ "${current}" -lt "${want_max}" ]; then
-            lines="${lines}${key} = ${want_max}
+        # An equal value is kept in the file: on a re-run it is most likely our own earlier setting.
+        if [ "${current}" -le "${want}" ]; then
+            lines="${lines}${key} = ${want}
 "
         fi
     done
-    for key in net.core.rmem_default net.core.wmem_default; do
-        current="$(sysctl -n "${key}" 2>/dev/null || echo 0)"
-        if [ "${current}" -lt "${want_default}" ]; then
-            lines="${lines}${key} = ${want_default}
-"
-        fi
-    done
-    current="$(sysctl -n net.core.netdev_max_backlog 2>/dev/null || echo 0)"
-    if [ "${current}" -lt 16384 ]; then
-        lines="${lines}net.core.netdev_max_backlog = 16384
-"
-    fi
     # Keep the kernel's outgoing port range clear of the relay allocation range.
-    local range low high
+    local range low high previous=""
     range="$(sysctl -n net.ipv4.ip_local_port_range 2>/dev/null || echo "")"
     low="$(printf '%s' "${range}" | tr '\t' ' ' | cut -d ' ' -f 1)"
     high="$(printf '%s' "${range}" | tr '\t' ' ' | tr -s ' ' | cut -d ' ' -f 2)"
     if [ -n "${low}" ] && [ -n "${high}" ] && [ "${high}" -ge "${PORT_MIN}" ] && [ "${low}" -le "${PORT_MAX}" ] && [ "${PORT_MIN}" -gt 20000 ]; then
         lines="${lines}net.ipv4.ip_local_port_range = 10240 $((PORT_MIN - 1))
 "
+    else
+        # No overlap now; if an earlier run moved the range, keep that line so it survives a reboot.
+        previous="$(cat "${file}" "${legacy}" 2>/dev/null | grep '^net\.ipv4\.ip_local_port_range = [0-9]* [0-9]*$' | tail -n 1 || true)"
+        if [ -n "${previous}" ]; then
+            lines="${lines}${previous}
+"
+        fi
     fi
     if [ -z "${lines}" ]; then
+        rm -f "${legacy}"
         log "Kernel network parameters already sufficient"
         return 0
     fi
     printf '# Written by the velpane-relay installer\n%s' "${lines}" >"${file}"
+    rm -f "${legacy}"
     sysctl -q -p "${file}" || warn "could not apply ${file}; it takes effect at the next boot"
     log "Kernel network parameters written to ${file}"
 }

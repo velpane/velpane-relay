@@ -18,7 +18,7 @@ HTTP proxy or CDN: TURN needs direct UDP and TCP).
   compressed. On a host without `/etc/docker/daemon.json` the same cap is written there as the
   host-wide default, so containers you add later are capped too. An existing `daemon.json` that
   already limits logs is left alone.
-- **Kernel UDP buffers** in `/etc/sysctl.d/99-velpane-relay.conf`. Values are only ever raised.
+- **Kernel UDP buffers** in `/etc/sysctl.d/99-zz-velpane-relay.conf`. Values are only ever raised, and the file name sorts last so another `99-` file cannot lower them again at boot.
 - **Firewall rules** when `ufw` or `firewalld` is active: `3478/udp`, the UDP allocation range,
   and the HTTPS port.
 - **The stack** in `/opt/velpane-relay`, started with Docker Compose:

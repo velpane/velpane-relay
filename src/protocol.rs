@@ -256,6 +256,7 @@ impl RelayProtocolEngine {
                 };
 
                 if !route.entity.check_fast_path_admission(
+                    route.credential_expiry_unix,
                     route.traffic_class,
                     cd.payload.len(),
                     recv_mono_ns / 1_000,
@@ -409,7 +410,8 @@ impl RelayProtocolEngine {
             return;
         }
         if !alloc.entity.check_fast_path_admission(
-            TrafficClass::Video,
+            alloc.credential_expiry_unix,
+            TrafficClass::Mixed,
             payload.len(),
             recv_mono_ns / 1_000,
             &self.metrics,
@@ -478,7 +480,10 @@ impl RelayProtocolEngine {
             }
         };
 
-        if self.table.is_entity_revoked(&principal.billing_entity_id) {
+        if self.table.is_entity_revoked(
+            &principal.billing_entity_id,
+            principal.credential_expiry_unix,
+        ) {
             self.metrics.inc_dropped(DropReason::Revoked);
             let fresh_nonce = self.authenticator.issue_nonce();
             return build_unauthenticated_error(
@@ -688,7 +693,7 @@ impl RelayProtocolEngine {
                         use_sha256,
                     );
                 }
-                let traffic_class = attrs.traffic_class.unwrap_or(TrafficClass::Video);
+                let traffic_class = attrs.traffic_class.unwrap_or_default();
                 match self
                     .table
                     .bind_channel(tuple, username, ch_num, peer_addr, traffic_class)
@@ -835,9 +840,10 @@ fn spawn_peer_to_client_loop(
                         .filter(|&(_, _, exp)| exp > recv_mono_ns);
 
                     let traffic_class = active_channel
-                        .map_or(TrafficClass::Video, |(_, tc, _)| tc);
+                        .map_or(TrafficClass::Mixed, |(_, tc, _)| tc);
 
                     if !alloc.entity.check_fast_path_admission(
+                        alloc.credential_expiry_unix,
                         traffic_class,
                         n,
                         recv_mono_ns / 1_000,

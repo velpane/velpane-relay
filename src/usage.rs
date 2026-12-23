@@ -51,6 +51,10 @@ pub struct UsageSyncDirective {
     /// Entities that must be immediately revoked.
     #[serde(default)]
     pub revoked_entities: Vec<String>,
+    /// Limits `revoked_entities` to credentials that expire at or before this Unix time (see
+    /// [`crate::control::RevokeEntityRequest::credentials_through_unix`]).
+    #[serde(default)]
+    pub revoked_credentials_through_unix: Option<u64>,
 }
 
 /// Pluggable asynchronous batch sink for 10-second relay usage telemetry.
@@ -392,7 +396,7 @@ pub async fn flush_usage_once(
                 table.set_entity_over_quota(entity_id, false, None);
             }
             for entity_id in &directive.revoked_entities {
-                let _ = table.revoke_entity(entity_id);
+                let _ = table.revoke_entity(entity_id, directive.revoked_credentials_through_unix);
             }
             Ok(count)
         }

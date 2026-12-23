@@ -19,7 +19,8 @@ use crate::clock::Clock;
 use crate::loopback::RelayUdpSocket;
 use crate::metrics::{DropReason, RelayMetrics};
 use crate::throttle::{
-    AtomicTokenBucket, DEFAULT_VIDEO_SOFT_THROTTLE_BPS, TrafficClass, atomic_try_update,
+    AtomicTokenBucket, DEFAULT_VIDEO_SOFT_THROTTLE_BPS, MIXED_BURST_WINDOW_MS, MIXED_RATE_PERCENT,
+    TrafficClass, atomic_try_update,
 };
 
 /// Number of independent allocation shards (power of two for fast bitmask dispatch).
@@ -90,17 +91,26 @@ impl std::fmt::Debug for ClientSink {
     }
 }
 
+const fn mixed_rate_bps(video_bps: u64) -> u64 {
+    video_bps.saturating_mul(MIXED_RATE_PERCENT) / 100
+}
+
 /// Shared per-billing-entity metering, soft-throttle, and instant revocation kill-switch.
 #[derive(Debug)]
 pub struct EntityState {
     /// Billing entity identifier (`user_id`, `org_id`, or `self-hosted`).
     pub billing_entity_id: String,
-    /// Atomic kill-switch tripped immediately on `POST /internal/v1/revoke`.
-    pub revoked: AtomicBool,
+    /// Atomic kill-switch tripped immediately on `POST /internal/v1/revoke`: credentials that
+    /// expire at or before this Unix time are refused (`0` = none, `u64::MAX` = all of them).
+    /// Credentials issued after the revocation expire later, so an entity that is entitled
+    /// again only needs fresh ones.
+    revoked_through_unix: AtomicU64,
     /// Atomic flag indicating whether this entity is currently over its monthly relay quota.
     pub over_quota: AtomicBool,
     /// Lock-free `2 Mbps` token bucket applied ONLY to `TrafficClass::Video` when `over_quota` is true.
     pub video_bucket: AtomicTokenBucket,
+    /// Token bucket of untagged (`TrafficClass::Mixed`) channels when `over_quota` is true.
+    mixed_bucket: AtomicTokenBucket,
     /// Unreported ingress ciphertext bytes accumulated since the last 10-second batch flush.
     pub delta_ingress_bytes: AtomicU64,
     /// Unreported egress ciphertext bytes accumulated since the last 10-second batch flush.
@@ -117,9 +127,13 @@ impl EntityState {
     pub fn new(billing_entity_id: String, video_throttle_bps: u64) -> Self {
         Self {
             billing_entity_id,
-            revoked: AtomicBool::new(false),
+            revoked_through_unix: AtomicU64::new(0),
             over_quota: AtomicBool::new(false),
             video_bucket: AtomicTokenBucket::new(video_throttle_bps),
+            mixed_bucket: AtomicTokenBucket::with_burst_window_ms(
+                mixed_rate_bps(video_throttle_bps),
+                MIXED_BURST_WINDOW_MS,
+            ),
             delta_ingress_bytes: AtomicU64::new(0),
             delta_egress_bytes: AtomicU64::new(0),
             delta_relayed_packets: AtomicU64::new(0),
@@ -127,22 +141,53 @@ impl EntityState {
         }
     }
 
+    /// Refuses the entity's credentials that expire at or before `through_unix`, or all of them
+    /// when it is `None`. A revocation is never weakened by a later, narrower one.
+    pub fn revoke(&self, through_unix: Option<u64>) {
+        self.revoked_through_unix
+            .fetch_max(through_unix.unwrap_or(u64::MAX), Ordering::AcqRel);
+    }
+
+    /// Whether a credential of this entity with the given expiry is revoked. A credential
+    /// without an expiry is covered by every revocation.
+    #[inline]
+    #[must_use]
+    pub fn is_revoked(&self, credential_expiry_unix: Option<u64>) -> bool {
+        match self.revoked_through_unix.load(Ordering::Acquire) {
+            0 => false,
+            u64::MAX => true,
+            through => credential_expiry_unix.is_none_or(|expiry| expiry <= through),
+        }
+    }
+
+    /// Changes the over-quota video rate, and the untagged one with it.
+    pub fn set_throttle_bps(&self, video_bps: u64) {
+        self.video_bucket.set_rate_bps(video_bps);
+        self.mixed_bucket.set_rate_bps(mixed_rate_bps(video_bps));
+    }
+
     /// Evaluates fast-path revocation and over-quota `2 Mbps` video token-bucket admission.
     #[inline]
     pub fn check_fast_path_admission(
         &self,
+        credential_expiry_unix: Option<u64>,
         traffic_class: TrafficClass,
         payload_len: usize,
         now_monotonic_us: u64,
         metrics: &RelayMetrics,
     ) -> bool {
-        if self.revoked.load(Ordering::Acquire) {
+        if self.is_revoked(credential_expiry_unix) {
             metrics.inc_dropped(DropReason::Revoked);
             return false;
         }
-        if traffic_class == TrafficClass::Video
+        let bucket = match traffic_class {
+            TrafficClass::Interactive => None,
+            TrafficClass::Video => Some(&self.video_bucket),
+            TrafficClass::Mixed => Some(&self.mixed_bucket),
+        };
+        if let Some(bucket) = bucket
             && self.over_quota.load(Ordering::Acquire)
-            && !self.video_bucket.try_consume(payload_len, now_monotonic_us)
+            && !bucket.try_consume(payload_len, now_monotonic_us)
         {
             self.delta_throttled_packets.fetch_add(1, Ordering::Relaxed);
             metrics.inc_dropped(DropReason::Throttle);
@@ -186,6 +231,8 @@ pub struct FastChannelRoute {
     pub relay_socket: Arc<RelayUdpSocket>,
     /// Billing entity state (atomic revocation, token bucket, byte counters).
     pub entity: Arc<EntityState>,
+    /// Expiry of the credential that created the allocation (if `turn-rest`).
+    pub credential_expiry_unix: Option<u64>,
     /// Owning allocation handle (to verify allocation lifetime hasn't expired).
     pub allocation_expires_mono_ns: Arc<AtomicU64>,
     /// Monotonic expiration timestamp (`ns`) of this channel binding.
@@ -227,7 +274,7 @@ impl AllocationEntry {
     #[must_use]
     pub fn is_active(&self, now_mono_ns: u64) -> bool {
         !self.cancel.is_cancelled()
-            && !self.entity.revoked.load(Ordering::Acquire)
+            && !self.entity.is_revoked(self.credential_expiry_unix)
             && self.expires_at_mono_ns.load(Ordering::Acquire) > now_mono_ns
     }
 
@@ -417,15 +464,19 @@ impl ShardedAllocationTable {
         ))
     }
 
-    /// Returns `true` if `billing_entity_id` has been revoked.
+    /// Returns `true` if the credential of `billing_entity_id` with this expiry is revoked.
     #[must_use]
-    pub fn is_entity_revoked(&self, billing_entity_id: &str) -> bool {
+    pub fn is_entity_revoked(
+        &self,
+        billing_entity_id: &str,
+        credential_expiry_unix: Option<u64>,
+    ) -> bool {
         let Ok(guard) = self.entities.lock() else {
             return false;
         };
         guard
             .get(billing_entity_id)
-            .is_some_and(|e| e.revoked.load(Ordering::Acquire))
+            .is_some_and(|e| e.is_revoked(credential_expiry_unix))
     }
 
     /// Computes effective allocation lifetime in seconds clamped to `[60..=MAX_ALLOCATION_LIFETIME_SECS]`
@@ -465,7 +516,7 @@ impl ShardedAllocationTable {
             client_sink,
         } = params;
         let entity = self.get_or_create_entity(&billing_entity_id);
-        if entity.revoked.load(Ordering::Acquire) {
+        if entity.is_revoked(credential_expiry_unix) {
             return Err(AllocationOpError::EntityRevoked);
         }
 
@@ -541,7 +592,7 @@ impl ShardedAllocationTable {
         if alloc.username != username {
             return Err(AllocationOpError::WrongCredentials);
         }
-        if alloc.entity.revoked.load(Ordering::Acquire) {
+        if alloc.entity.is_revoked(alloc.credential_expiry_unix) {
             return Err(AllocationOpError::EntityRevoked);
         }
 
@@ -589,7 +640,7 @@ impl ShardedAllocationTable {
         if alloc.username != username {
             return Err(AllocationOpError::WrongCredentials);
         }
-        if alloc.entity.revoked.load(Ordering::Acquire) {
+        if alloc.entity.is_revoked(alloc.credential_expiry_unix) {
             return Err(AllocationOpError::EntityRevoked);
         }
 
@@ -636,7 +687,7 @@ impl ShardedAllocationTable {
         if alloc.username != username {
             return Err(AllocationOpError::WrongCredentials);
         }
-        if alloc.entity.revoked.load(Ordering::Acquire) {
+        if alloc.entity.is_revoked(alloc.credential_expiry_unix) {
             return Err(AllocationOpError::EntityRevoked);
         }
 
@@ -684,15 +735,20 @@ impl ShardedAllocationTable {
         Ok(())
     }
 
-    /// Immediately marks `billing_entity_id` revoked and tears down ALL active UDP and TCP
+    /// Immediately revokes the credentials of `billing_entity_id` that expire at or before
+    /// `through_unix` (all of them when `None`) and tears down ALL their active UDP and TCP
     /// allocations across all 64 shards in `< 100 ms` (typically `< 1 ms`).
     ///
     /// Returns `(closed_allocations, elapsed_us)`.
-    pub fn revoke_entity(&self, billing_entity_id: &str) -> (usize, u64) {
+    pub fn revoke_entity(
+        &self,
+        billing_entity_id: &str,
+        through_unix: Option<u64>,
+    ) -> (usize, u64) {
         let start_us = self.clock.now_monotonic_us();
         let entity = self.get_or_create_entity(billing_entity_id);
         // Step 1: Trip the atomic kill-switch immediately so in-flight fast-path packets stop in < 1 µs.
-        entity.revoked.store(true, Ordering::Release);
+        entity.revoke(through_unix);
 
         // Step 2: Sweep all 64 shards, cancelling allocation tokens and evicting fast-path routes.
         let mut closed = 0usize;
@@ -700,7 +756,9 @@ impl ShardedAllocationTable {
             if let Ok(mut guard) = shard.control.lock() {
                 let before = guard.allocations.len();
                 guard.allocations.retain(|_, alloc| {
-                    if alloc.entity.billing_entity_id == billing_entity_id {
+                    if alloc.entity.billing_entity_id == billing_entity_id
+                        && alloc.entity.is_revoked(alloc.credential_expiry_unix)
+                    {
                         alloc.cancel.cancel();
                         closed += 1;
                         false
@@ -738,7 +796,7 @@ impl ShardedAllocationTable {
     ) {
         let entity = self.get_or_create_entity(billing_entity_id);
         if let Some(bps) = custom_rate_bps {
-            entity.video_bucket.set_rate_bps(bps);
+            entity.set_throttle_bps(bps);
         }
         entity.over_quota.store(over_quota, Ordering::Release);
     }
@@ -862,6 +920,7 @@ impl ShardedAllocationTable {
                                 peer_addr,
                                 relay_socket: Arc::clone(&alloc.relay_socket),
                                 entity: Arc::clone(&alloc.entity),
+                                credential_expiry_unix: alloc.credential_expiry_unix,
                                 allocation_expires_mono_ns: Arc::clone(&alloc.expires_at_mono_ns),
                                 channel_expires_mono_ns: ch_exp,
                             }),

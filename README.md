@@ -18,7 +18,7 @@ Self-hosted personal deployments, air-gapped enterprise clusters, and multi-regi
 - **Dual Authentication Modes**:
   - **Self-Hosted Static Token Mode**: Authenticate with a single static `VELPANE_RELAY_SECRET` printed as a one-line pasteable URI at startup (`velpane-relay://<host>:<port>?secret=<token>`).
   - **Stateless `draft-uberti-behave-turn-rest` Mode**: Locally verifies temporary 12-hour HMAC-SHA256 credentials (`username = "<expiry_unix>:<billing_entity_id>"`) in constant time with zero database lookups.
-- **Selective 2 Mbps Video Soft-Throttling**: When an entity is flagged over quota via the control API or usage reporter sync, video channels are smoothly shaped to `2 Mbps` via a lock-free atomic token bucket without dropping the connection, while interactive channels (audio, terminal PTY, input, and approvals) remain completely unthrottled.
+- **Selective 2 Mbps Video Soft-Throttling**: When an entity is flagged over quota via the control API or usage reporter sync, video channels are smoothly shaped to `2 Mbps` via a lock-free atomic token bucket without dropping the connection, while interactive channels (audio, terminal PTY, input, and approvals) remain completely unthrottled. A client that cannot tag its channels, such as a browser, carries everything on one untagged channel; it gets 150 % of the video limit and a one-second burst, so sound and input still fit next to video that its sender already shapes.
 - **Low-Overhead RTT Probe Responder**: Responds to STUN Binding and comprehension-optional `VELPANE-RTT-PROBE` (`0x8056`) probes with microsecond server receive/transmit timestamps and node drain/load telemetry so dual peers can pick the region minimizing `RTT_host + RTT_client`.
 - **Instant Entity Revocation (`< 100 ms`) & Graceful Drain (`SIGUSR1`)**:
   Internal authenticated control endpoint (`POST /internal/v1/revoke`) atomically trips the entity kill-switch and closes all active UDP and TCP allocations in under `100 ms`. Sending `SIGUSR1` enters drain mode, rejecting new allocations while preserving active sessions.
@@ -106,7 +106,7 @@ All settings can be supplied via CLI flags, environment variables, or an optiona
 | `VELPANE_ACCEPT_PROXY_V2` | `false` | Accept PROXY protocol v2 preambles on the TCP listener from trusted upstream proxies |
 | `VELPANE_TRUSTED_PROXY_IPS` | — | Comma-separated upstream proxy IPs allowed to send PROXY protocol v2 preambles |
 | `VELPANE_USAGE_REPORT_URL` | — | Optional internal HTTP endpoint receiving 10-second usage delta batches |
-| `VELPANE_VIDEO_THROTTLE_BPS` | `2000000` | Soft-throttle bit rate (`2 Mbps`) applied to over-quota video channels |
+| `VELPANE_VIDEO_THROTTLE_BPS` | `2000000` | Soft-throttle bit rate (`2 Mbps`) applied to over-quota video channels; untagged channels get 150 % of it |
 
 ---
 
@@ -126,9 +126,9 @@ Bound exclusively to `VELPANE_INTERNAL_BIND` (`127.0.0.1:9090` by default):
   - `velpane_relay_draining`
 - `POST /internal/v1/revoke` (`Authorization: Bearer <VELPANE_CONTROL_TOKEN>`):
   ```json
-  { "billing_entity_id": "ent_01JEXAMPLE", "reason": "member_revoked" }
+  { "billing_entity_id": "ent_01JEXAMPLE", "reason": "member_revoked", "credentials_through_unix": 1800043200 }
   ```
-  Closes all active allocations for `billing_entity_id` in `< 100 ms`.
+  Closes all active allocations for `billing_entity_id` in `< 100 ms`. With `credentials_through_unix`, only credentials that expire at or before that time are refused, so an entity that is entitled again keeps working with newly issued ones. Without it, every credential of the entity is refused until the relay restarts.
 - `POST /internal/v1/quota` (`Authorization: Bearer <VELPANE_CONTROL_TOKEN>`):
   ```json
   { "billing_entity_id": "ent_01JEXAMPLE", "over_quota": true }

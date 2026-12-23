@@ -81,6 +81,7 @@ async fn over_quota_throttles_video_to_2mbps_while_interactive_passes_unthrottle
     // 1. Under quota: 200 x 1,200-byte Video packets pass 100% unthrottled at t=0.
     for _ in 0..200 {
         assert!(entity.check_fast_path_admission(
+            None,
             TrafficClass::Video,
             1_200,
             clock.now_monotonic_us(),
@@ -97,6 +98,7 @@ async fn over_quota_throttles_video_to_2mbps_while_interactive_passes_unthrottle
     let mut interactive_passed = 0usize;
     for _ in 0..200 {
         if entity.check_fast_path_admission(
+            None,
             TrafficClass::Video,
             1_000,
             clock.now_monotonic_us(),
@@ -105,6 +107,7 @@ async fn over_quota_throttles_video_to_2mbps_while_interactive_passes_unthrottle
             video_passed += 1;
         }
         if entity.check_fast_path_admission(
+            None,
             TrafficClass::Interactive,
             1_000,
             clock.now_monotonic_us(),
@@ -117,6 +120,64 @@ async fn over_quota_throttles_video_to_2mbps_while_interactive_passes_unthrottle
     assert_eq!(video_passed, 25); // 25,000 B burst cap
     assert_eq!(interactive_passed, 200); // 100% of PTY/Audio/Agent packets admitted!
     assert_eq!(metrics.dropped_packets(DropReason::Throttle), 175);
+}
+
+#[tokio::test]
+async fn an_untagged_channel_keeps_room_for_shaped_video_and_everything_next_to_it() {
+    let clock = Arc::new(TestClock::at_unix_secs(1_800_000_000));
+    let metrics = Arc::new(RelayMetrics::new());
+    let table = ShardedAllocationTable::new(
+        1024,
+        DEFAULT_VIDEO_SOFT_THROTTLE_BPS,
+        clock.clone(),
+        metrics.clone(),
+    );
+    let entity = table.get_or_create_entity("ent_browser");
+    table.set_entity_over_quota("ent_browser", true, None);
+    let admit = |bytes: usize| {
+        entity.check_fast_path_admission(
+            None,
+            TrafficClass::default(),
+            bytes,
+            clock.now_monotonic_us(),
+            &metrics,
+        )
+    };
+
+    // Ten seconds of a client whose sender holds the picture at 2 Mbps (25,000 B every 100 ms,
+    // one 60,000 B keyframe a second) while sound and terminal output add about 0.4 Mbps.
+    for tick in 0..100 {
+        let picture = if tick % 10 == 0 { 60_000 } else { 21_000 };
+        for _ in 0..picture / 1_000 {
+            assert!(admit(1_000), "picture lost at tick {tick}");
+        }
+        for _ in 0..10 {
+            assert!(admit(500), "sound or terminal lost at tick {tick}");
+        }
+        clock.advance_ms(100);
+    }
+
+    // A sender that ignores the limit is still held near it: 20 Mbps offered, 3 Mbps forwarded.
+    let mut forwarded = 0usize;
+    for _ in 0..100 {
+        for _ in 0..250 {
+            if admit(1_000) {
+                forwarded += 1_000;
+            }
+        }
+        clock.advance_ms(100);
+    }
+    assert!(
+        (3_600_000..=4_200_000).contains(&forwarded),
+        "forwarded {forwarded} bytes in ten seconds"
+    );
+
+    // A changed video limit moves the untagged one with it.
+    table.set_entity_over_quota("ent_browser", true, Some(4_000_000));
+    assert_eq!(entity.video_bucket.rate_bps(), 4_000_000);
+    clock.advance_secs(2);
+    let burst = (0..2_000).filter(|_| admit(1_000)).count();
+    assert_eq!(burst, 750);
 }
 
 #[tokio::test]
@@ -216,7 +277,7 @@ async fn sharded_table_revokes_128_allocations_under_100ms_and_isolates_other_en
 
     // Measure real wall-clock execution time of revoking 128 allocations across all 64 shards
     let wall_start = Instant::now();
-    let (closed, _clock_us) = table.revoke_entity("ent_revoked");
+    let (closed, _clock_us) = table.revoke_entity("ent_revoked", None);
     let wall_elapsed = wall_start.elapsed();
 
     assert_eq!(closed, 128);
@@ -360,6 +421,7 @@ async fn channel_bind_conflicts_expiry_and_usage_batch_requeue_work_correctly() 
         over_quota_entities: vec!["ent_usage".to_owned()],
         cleared_quota_entities: Vec::new(),
         revoked_entities: Vec::new(),
+        revoked_credentials_through_unix: None,
     });
     let flushed = flush_usage_once(&table, &metrics, clock.as_ref(), "us-east", 10, &reporter)
         .await
@@ -487,12 +549,67 @@ async fn table_quota_caps_refresh_lifetime_and_revoked_admission_branches() {
     );
 
     // Revoke entity -> check_fast_path_admission increments DropReason::Revoked
-    let _ = table.revoke_entity("ent_cap");
+    let _ = table.revoke_entity("ent_cap", None);
     assert!(!alloc.entity.check_fast_path_admission(
+        None,
         TrafficClass::Interactive,
         64,
         clock.now_monotonic_us(),
         &metrics,
     ));
     assert_eq!(metrics.dropped_packets(DropReason::Revoked), 1);
+}
+
+#[tokio::test]
+async fn a_revocation_covers_the_credentials_issued_so_far_and_not_later_ones() {
+    let clock = Arc::new(TestClock::at_unix_secs(1_800_000_000));
+    let table = ShardedAllocationTable::new(
+        64,
+        DEFAULT_VIDEO_SOFT_THROTTLE_BPS,
+        clock.clone(),
+        Arc::new(RelayMetrics::new()),
+    );
+    let sock = Arc::new(RelayUdpSocket::Os(
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+    ));
+    let allocate = |port: u16, expiry: u64| {
+        let client_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        table.insert_allocation(NewAllocationParams {
+            tuple: ClientTuple {
+                transport: ClientTransport::Udp,
+                client_addr,
+            },
+            username: format!("{expiry}:ent_back"),
+            billing_entity_id: "ent_back".to_owned(),
+            credential_expiry_unix: Some(expiry),
+            lifetime_secs: 600,
+            relay_socket: Arc::clone(&sock),
+            relayed_addr: client_addr,
+            client_sink: ClientSink::Udp {
+                socket: Arc::clone(&sock),
+                client_addr,
+            },
+        })
+    };
+    let issued_now = 1_800_043_200;
+    let old = allocate(30_001, issued_now).unwrap();
+
+    assert_eq!(table.revoke_entity("ent_back", Some(issued_now)).0, 1);
+    assert!(!old.is_active(clock.now_monotonic_ns()));
+    assert_eq!(
+        allocate(30_002, issued_now).unwrap_err(),
+        AllocationOpError::EntityRevoked
+    );
+    assert!(table.is_entity_revoked("ent_back", None));
+
+    // Entitled again: a credential issued a second later works, and repeating the revocation
+    // of the earlier ones leaves it alone.
+    let fresh = allocate(30_002, issued_now + 1).unwrap();
+    assert_eq!(table.revoke_entity("ent_back", Some(issued_now)).0, 0);
+    assert!(fresh.is_active(clock.now_monotonic_ns()));
+
+    // A revocation without a limit covers everything, and a narrower one does not weaken it.
+    assert_eq!(table.revoke_entity("ent_back", None).0, 1);
+    table.revoke_entity("ent_back", Some(issued_now));
+    assert!(table.is_entity_revoked("ent_back", Some(u64::MAX - 1)));
 }

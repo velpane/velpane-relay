@@ -411,7 +411,7 @@ impl RelayProtocolEngine {
         }
         if !alloc.entity.check_fast_path_admission(
             alloc.credential_expiry_unix,
-            TrafficClass::Video,
+            TrafficClass::Mixed,
             payload.len(),
             recv_mono_ns / 1_000,
             &self.metrics,
@@ -693,7 +693,7 @@ impl RelayProtocolEngine {
                         use_sha256,
                     );
                 }
-                let traffic_class = attrs.traffic_class.unwrap_or(TrafficClass::Video);
+                let traffic_class = attrs.traffic_class.unwrap_or_default();
                 match self
                     .table
                     .bind_channel(tuple, username, ch_num, peer_addr, traffic_class)
@@ -840,7 +840,7 @@ fn spawn_peer_to_client_loop(
                         .filter(|&(_, _, exp)| exp > recv_mono_ns);
 
                     let traffic_class = active_channel
-                        .map_or(TrafficClass::Video, |(_, tc, _)| tc);
+                        .map_or(TrafficClass::Mixed, |(_, tc, _)| tc);
 
                     if !alloc.entity.check_fast_path_admission(
                         alloc.credential_expiry_unix,

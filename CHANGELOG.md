@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `POST /internal/v1/revoke` accepts `credentials_through_unix`, and the usage batch response accepts `revoked_credentials_through_unix`. They limit a revocation to the credentials issued so far.
 
+### Changed
+
+- Over quota, a channel bound without `VELPANE-TRAFFIC-CLASS` is no longer treated as pure video. It carries sound, input and terminals too, so it is limited to 150 % of the video rate with a one-second burst.
+
 ### Fixed
 
 - An entity that was revoked and later entitled again could not allocate until the relay restarted.

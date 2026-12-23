@@ -19,7 +19,8 @@ use crate::clock::Clock;
 use crate::loopback::RelayUdpSocket;
 use crate::metrics::{DropReason, RelayMetrics};
 use crate::throttle::{
-    AtomicTokenBucket, DEFAULT_VIDEO_SOFT_THROTTLE_BPS, TrafficClass, atomic_try_update,
+    AtomicTokenBucket, DEFAULT_VIDEO_SOFT_THROTTLE_BPS, MIXED_BURST_WINDOW_MS, MIXED_RATE_PERCENT,
+    TrafficClass, atomic_try_update,
 };
 
 /// Number of independent allocation shards (power of two for fast bitmask dispatch).
@@ -90,6 +91,10 @@ impl std::fmt::Debug for ClientSink {
     }
 }
 
+const fn mixed_rate_bps(video_bps: u64) -> u64 {
+    video_bps.saturating_mul(MIXED_RATE_PERCENT) / 100
+}
+
 /// Shared per-billing-entity metering, soft-throttle, and instant revocation kill-switch.
 #[derive(Debug)]
 pub struct EntityState {
@@ -104,6 +109,8 @@ pub struct EntityState {
     pub over_quota: AtomicBool,
     /// Lock-free `2 Mbps` token bucket applied ONLY to `TrafficClass::Video` when `over_quota` is true.
     pub video_bucket: AtomicTokenBucket,
+    /// Token bucket of untagged (`TrafficClass::Mixed`) channels when `over_quota` is true.
+    mixed_bucket: AtomicTokenBucket,
     /// Unreported ingress ciphertext bytes accumulated since the last 10-second batch flush.
     pub delta_ingress_bytes: AtomicU64,
     /// Unreported egress ciphertext bytes accumulated since the last 10-second batch flush.
@@ -123,6 +130,10 @@ impl EntityState {
             revoked_through_unix: AtomicU64::new(0),
             over_quota: AtomicBool::new(false),
             video_bucket: AtomicTokenBucket::new(video_throttle_bps),
+            mixed_bucket: AtomicTokenBucket::with_burst_window_ms(
+                mixed_rate_bps(video_throttle_bps),
+                MIXED_BURST_WINDOW_MS,
+            ),
             delta_ingress_bytes: AtomicU64::new(0),
             delta_egress_bytes: AtomicU64::new(0),
             delta_relayed_packets: AtomicU64::new(0),
@@ -149,6 +160,12 @@ impl EntityState {
         }
     }
 
+    /// Changes the over-quota video rate, and the untagged one with it.
+    pub fn set_throttle_bps(&self, video_bps: u64) {
+        self.video_bucket.set_rate_bps(video_bps);
+        self.mixed_bucket.set_rate_bps(mixed_rate_bps(video_bps));
+    }
+
     /// Evaluates fast-path revocation and over-quota `2 Mbps` video token-bucket admission.
     #[inline]
     pub fn check_fast_path_admission(
@@ -163,9 +180,14 @@ impl EntityState {
             metrics.inc_dropped(DropReason::Revoked);
             return false;
         }
-        if traffic_class == TrafficClass::Video
+        let bucket = match traffic_class {
+            TrafficClass::Interactive => None,
+            TrafficClass::Video => Some(&self.video_bucket),
+            TrafficClass::Mixed => Some(&self.mixed_bucket),
+        };
+        if let Some(bucket) = bucket
             && self.over_quota.load(Ordering::Acquire)
-            && !self.video_bucket.try_consume(payload_len, now_monotonic_us)
+            && !bucket.try_consume(payload_len, now_monotonic_us)
         {
             self.delta_throttled_packets.fetch_add(1, Ordering::Relaxed);
             metrics.inc_dropped(DropReason::Throttle);
@@ -774,7 +796,7 @@ impl ShardedAllocationTable {
     ) {
         let entity = self.get_or_create_entity(billing_entity_id);
         if let Some(bps) = custom_rate_bps {
-            entity.video_bucket.set_rate_bps(bps);
+            entity.set_throttle_bps(bps);
         }
         entity.over_quota.store(over_quota, Ordering::Release);
     }

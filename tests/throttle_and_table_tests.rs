@@ -123,6 +123,64 @@ async fn over_quota_throttles_video_to_2mbps_while_interactive_passes_unthrottle
 }
 
 #[tokio::test]
+async fn an_untagged_channel_keeps_room_for_shaped_video_and_everything_next_to_it() {
+    let clock = Arc::new(TestClock::at_unix_secs(1_800_000_000));
+    let metrics = Arc::new(RelayMetrics::new());
+    let table = ShardedAllocationTable::new(
+        1024,
+        DEFAULT_VIDEO_SOFT_THROTTLE_BPS,
+        clock.clone(),
+        metrics.clone(),
+    );
+    let entity = table.get_or_create_entity("ent_browser");
+    table.set_entity_over_quota("ent_browser", true, None);
+    let admit = |bytes: usize| {
+        entity.check_fast_path_admission(
+            None,
+            TrafficClass::default(),
+            bytes,
+            clock.now_monotonic_us(),
+            &metrics,
+        )
+    };
+
+    // Ten seconds of a client whose sender holds the picture at 2 Mbps (25,000 B every 100 ms,
+    // one 60,000 B keyframe a second) while sound and terminal output add about 0.4 Mbps.
+    for tick in 0..100 {
+        let picture = if tick % 10 == 0 { 60_000 } else { 21_000 };
+        for _ in 0..picture / 1_000 {
+            assert!(admit(1_000), "picture lost at tick {tick}");
+        }
+        for _ in 0..10 {
+            assert!(admit(500), "sound or terminal lost at tick {tick}");
+        }
+        clock.advance_ms(100);
+    }
+
+    // A sender that ignores the limit is still held near it: 20 Mbps offered, 3 Mbps forwarded.
+    let mut forwarded = 0usize;
+    for _ in 0..100 {
+        for _ in 0..250 {
+            if admit(1_000) {
+                forwarded += 1_000;
+            }
+        }
+        clock.advance_ms(100);
+    }
+    assert!(
+        (3_600_000..=4_200_000).contains(&forwarded),
+        "forwarded {forwarded} bytes in ten seconds"
+    );
+
+    // A changed video limit moves the untagged one with it.
+    table.set_entity_over_quota("ent_browser", true, Some(4_000_000));
+    assert_eq!(entity.video_bucket.rate_bps(), 4_000_000);
+    clock.advance_secs(2);
+    let burst = (0..2_000).filter(|_| admit(1_000)).count();
+    assert_eq!(burst, 750);
+}
+
+#[tokio::test]
 async fn sharded_table_revokes_128_allocations_under_100ms_and_isolates_other_entities() {
     let clock = Arc::new(TestClock::at_unix_secs(1_800_000_000));
     let metrics = Arc::new(RelayMetrics::new());

@@ -3,6 +3,11 @@
 //! When a billing entity exceeds its monthly official TURN quota, video channels are shaped to
 //! `2 Mbps` (`250,000 bytes/s`) without terminating the allocation, while interactive channels
 //! (`Audio`, `PTY`, `Input`, `Control`, `Agent`) bypass the video throttler completely.
+//!
+//! A client that shapes its own video binds its channel as `Interactive`. A browser cannot send
+//! the attribute, and everything it does shares one 5-tuple, so an untagged channel is `Mixed`:
+//! it gets room for the shaped video plus sound, input and terminals, and a burst long enough
+//! for a keyframe, instead of losing keystrokes and pictures to a video-only budget.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -33,6 +38,12 @@ pub const DEFAULT_VIDEO_SOFT_THROTTLE_BPS: u64 = 2_000_000;
 /// Default token-bucket burst window in milliseconds (`100 ms` = `25,000 bytes` at `2 Mbps`).
 pub const DEFAULT_BURST_WINDOW_MS: u64 = 100;
 
+/// Rate of an untagged (`Mixed`) channel relative to the video soft-throttle, in percent.
+pub const MIXED_RATE_PERCENT: u64 = 150;
+
+/// Burst window of an untagged (`Mixed`) channel: a keyframe leaves its sender within one frame.
+pub const MIXED_BURST_WINDOW_MS: u64 = 1_000;
+
 const TOKENS_BITS: u32 = 26;
 const TOKENS_MASK: u64 = (1u64 << TOKENS_BITS) - 1; // 67,108,863 bytes max burst
 const TICK_MASK: u64 = (1u64 << (64 - TOKENS_BITS)) - 1; // 38 bits @ 16 µs = 50.9 days
@@ -43,11 +54,13 @@ const UNINITIALIZED_PACKED: u64 = u64::MAX;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TrafficClass {
     /// High-bandwidth media or bulk stream subject to `2 Mbps` soft-throttling when over quota.
-    #[default]
     Video,
     /// Latency-critical low-bandwidth interactive stream (`Audio`, `PTY`, `Input`, `Control`, `Agent`)
     /// exempt from over-quota video soft-throttling.
     Interactive,
+    /// Untagged: video and interactive traffic of one client on the same 5-tuple.
+    #[default]
+    Mixed,
 }
 
 impl TrafficClass {
@@ -57,6 +70,7 @@ impl TrafficClass {
         match self {
             Self::Video => 0,
             Self::Interactive => 1,
+            Self::Mixed => 2,
         }
     }
 
@@ -66,6 +80,7 @@ impl TrafficClass {
         match b {
             0 => Some(Self::Video),
             1 => Some(Self::Interactive),
+            2 => Some(Self::Mixed),
             _ => None,
         }
     }
@@ -78,6 +93,7 @@ impl TrafficClass {
 pub struct AtomicTokenBucket {
     rate_bps: AtomicU64,
     burst_bytes: AtomicU64,
+    burst_window_ms: u64,
     packed_state: AtomicU64,
 }
 
@@ -96,6 +112,7 @@ impl AtomicTokenBucket {
         Self {
             rate_bps: AtomicU64::new(clamped_bps),
             burst_bytes: AtomicU64::new(burst),
+            burst_window_ms,
             packed_state: AtomicU64::new(UNINITIALIZED_PACKED),
         }
     }
@@ -103,7 +120,7 @@ impl AtomicTokenBucket {
     /// Dynamically updates the target bit rate (`bits/s`) without taking any lock.
     pub fn set_rate_bps(&self, rate_bps: u64) {
         let clamped_bps = rate_bps.max(8_000);
-        let burst = compute_burst_bytes(clamped_bps, DEFAULT_BURST_WINDOW_MS);
+        let burst = compute_burst_bytes(clamped_bps, self.burst_window_ms);
         self.rate_bps.store(clamped_bps, Ordering::Release);
         self.burst_bytes.store(burst, Ordering::Release);
     }

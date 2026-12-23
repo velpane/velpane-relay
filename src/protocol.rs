@@ -256,6 +256,7 @@ impl RelayProtocolEngine {
                 };
 
                 if !route.entity.check_fast_path_admission(
+                    route.credential_expiry_unix,
                     route.traffic_class,
                     cd.payload.len(),
                     recv_mono_ns / 1_000,
@@ -409,6 +410,7 @@ impl RelayProtocolEngine {
             return;
         }
         if !alloc.entity.check_fast_path_admission(
+            alloc.credential_expiry_unix,
             TrafficClass::Video,
             payload.len(),
             recv_mono_ns / 1_000,
@@ -478,7 +480,10 @@ impl RelayProtocolEngine {
             }
         };
 
-        if self.table.is_entity_revoked(&principal.billing_entity_id) {
+        if self.table.is_entity_revoked(
+            &principal.billing_entity_id,
+            principal.credential_expiry_unix,
+        ) {
             self.metrics.inc_dropped(DropReason::Revoked);
             let fresh_nonce = self.authenticator.issue_nonce();
             return build_unauthenticated_error(
@@ -838,6 +843,7 @@ fn spawn_peer_to_client_loop(
                         .map_or(TrafficClass::Video, |(_, tc, _)| tc);
 
                     if !alloc.entity.check_fast_path_admission(
+            alloc.credential_expiry_unix,
                         traffic_class,
                         n,
                         recv_mono_ns / 1_000,

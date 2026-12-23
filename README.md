@@ -126,9 +126,9 @@ Bound exclusively to `VELPANE_INTERNAL_BIND` (`127.0.0.1:9090` by default):
   - `velpane_relay_draining`
 - `POST /internal/v1/revoke` (`Authorization: Bearer <VELPANE_CONTROL_TOKEN>`):
   ```json
-  { "billing_entity_id": "ent_01JEXAMPLE", "reason": "member_revoked" }
+  { "billing_entity_id": "ent_01JEXAMPLE", "reason": "member_revoked", "credentials_through_unix": 1800043200 }
   ```
-  Closes all active allocations for `billing_entity_id` in `< 100 ms`.
+  Closes all active allocations for `billing_entity_id` in `< 100 ms`. With `credentials_through_unix`, only credentials that expire at or before that time are refused, so an entity that is entitled again keeps working with newly issued ones. Without it, every credential of the entity is refused until the relay restarts.
 - `POST /internal/v1/quota` (`Authorization: Bearer <VELPANE_CONTROL_TOKEN>`):
   ```json
   { "billing_entity_id": "ent_01JEXAMPLE", "over_quota": true }

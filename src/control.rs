@@ -66,6 +66,11 @@ pub struct RevokeEntityRequest {
     /// Optional audit reason code (for example `"member_revoked"` or `"subscription_refunded"`).
     #[serde(default)]
     pub reason: Option<String>,
+    /// Refuse only credentials that expire at or before this Unix time: pass the expiry a
+    /// credential issued right now would get, and ones issued later keep working. Every
+    /// credential of the entity is refused when it is absent.
+    #[serde(default)]
+    pub credentials_through_unix: Option<u64>,
 }
 
 /// Response payload returned by `POST /internal/v1/revoke`.
@@ -186,7 +191,9 @@ async fn handle_revoke(
         );
     }
 
-    let (closed_allocations, elapsed_us) = state.table.revoke_entity(&req.billing_entity_id);
+    let (closed_allocations, elapsed_us) = state
+        .table
+        .revoke_entity(&req.billing_entity_id, req.credentials_through_unix);
     tracing::info!(
         entity_id = %req.billing_entity_id,
         closed_allocations,

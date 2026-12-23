@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `POST /internal/v1/revoke` accepts `credentials_through_unix`, and the usage batch response accepts `revoked_credentials_through_unix`. They limit a revocation to the credentials issued so far.
+
+### Fixed
+
+- An entity that was revoked and later entitled again could not allocate until the relay restarted.
+
 ## [0.1.0] - 2026-12-12
 
 First public release.

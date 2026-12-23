@@ -843,7 +843,7 @@ fn spawn_peer_to_client_loop(
                         .map_or(TrafficClass::Video, |(_, tc, _)| tc);
 
                     if !alloc.entity.check_fast_path_admission(
-            alloc.credential_expiry_unix,
+                        alloc.credential_expiry_unix,
                         traffic_class,
                         n,
                         recv_mono_ns / 1_000,
